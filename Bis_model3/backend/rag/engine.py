@@ -90,6 +90,69 @@ def _sanitize_internal_chunk_ids(text: str, chunks: List[KnowledgeChunk]) -> str
     cleaned = re.sub(r"\bchk-[A-Za-z0-9_-]{6,}\b", "the referenced BIS evidence", cleaned)
     return cleaned
 
+
+def _build_expanded_search_queries(query: str, application_context: Optional[Dict[str, Any]] = None) -> List[str]:
+    """
+    Build deterministic retrieval queries from a customer's natural-language or
+    questionnaire input. This is retrieval expansion only; it does not assert
+    regulatory applicability or generate standard numbers.
+    """
+    raw = (query or "").strip()
+    if not raw:
+        return []
+
+    candidates = [raw, _catalogue_query_from_product_request(raw)]
+    if application_context:
+        for key in ("productName", "productCategory", "description", "intendedUse",
+                    "materials", "components", "powerSource", "manufacturingProcess"):
+            value = application_context.get(key)
+            if isinstance(value, (list, tuple)):
+                value = " ".join(str(item) for item in value if item)
+            if value and str(value).strip():
+                candidates.append(str(value).strip())
+
+    # Questionnaire prompts often include labelled, independently searchable
+    # product attributes. Keep useful values but omit generic workflow labels.
+    for line in raw.splitlines():
+        line = re.sub(r"^\\s*[-*]\\s*", "", line).strip()
+        if ":" in line:
+            label, value = line.split(":", 1)
+            label = label.strip().lower()
+            value = value.strip()
+            if value and label not in {"origin", "role", "help needed", "business activity"}:
+                candidates.append(value)
+
+    # Also search compact groups of distinctive technical terms. This improves
+    # recall when the exact product name is absent from the BIS corpus.
+    words = re.findall(r"[A-Za-z][A-Za-z0-9+./-]{2,}", raw)
+    stop = {
+        "the", "and", "for", "with", "from", "that", "this", "are", "was",
+        "were", "you", "your", "product", "name", "details", "supplied",
+        "user", "need", "help", "what", "which", "how", "does", "have"
+    }
+    technical_terms = [word for word in words if word.lower() not in stop]
+    if technical_terms:
+        candidates.append(" ".join(technical_terms[:18]))
+
+    unique = []
+    seen = set()
+    for item in candidates:
+        item = re.sub(r"\\s+", " ", str(item)).strip()
+        key = item.casefold()
+        if item and key not in seen:
+            seen.add(key)
+            unique.append(item[:1200])
+    return unique[:8]
+
+
+HYBRID_FALLBACK_INSTRUCTION = SYSTEM_INSTRUCTION.replace(
+    "ONLY to the extent supported by the retrieved evidence.",
+    "Use retrieved evidence for regulatory facts. If evidence is missing, still provide useful general product/engineering analysis, clearly label it as unverified, and explain what must be checked with BIS."
+).replace(
+    "1. Use the supplied source_evidence as the authority for factual regulatory claims. Do not invent standard numbers, clauses, test values, fee amounts, timelines, forms, QCO status, or URLs.",
+    "1. Use supplied source_evidence as the sole authority for verified regulatory claims. When evidence is absent or incomplete, you MAY use general technical knowledge to explain product characteristics, likely regulatory search directions, risks, and follow-up questions. Do NOT invent or assert an IS number, clause, QCO, mandatory status, exemption, test limit, fee, timeline, form, or official URL. Any general-knowledge suggestion must be labelled UNVERIFIED and must not be presented as a BIS requirement."
+)
+
 class BISRAGEngine:
     def __init__(
         self,
@@ -324,12 +387,25 @@ class BISRAGEngine:
         search_query = query_clean
         active_filter = std_filter
 
-        # First retrieve the detailed regulatory corpus (standards/QCOs/manuals/clauses).
-        regulatory_results = self.retrieve_with_scores(
-            query=search_query,
-            top_k=8,
-            standard_filter=active_filter
-        )
+        # Search the original input plus expanded product/component terms. The
+        # expansion only broadens retrieval; it never creates regulatory facts.
+        expanded_queries = _build_expanded_search_queries(search_query, application_context)
+        merged_results: Dict[str, RetrievalResult] = {}
+        for expanded_query in expanded_queries:
+            for result in self.retrieve_with_scores(
+                query=expanded_query,
+                top_k=8,
+                standard_filter=active_filter
+            ):
+                key = result.chunk.chunk_id
+                current = merged_results.get(key)
+                if current is None or result.hybrid_score > current.hybrid_score:
+                    merged_results[key] = result
+        regulatory_results = sorted(
+            merged_results.values(),
+            key=lambda item: item.hybrid_score,
+            reverse=True
+        )[:12]
 
         # Then retrieve catalogue identifiers/titles from the CSV exported alongside
         # the BIS standards PDF. These are catalogue candidates only, never legal evidence.
@@ -426,7 +502,9 @@ class BISRAGEngine:
             if prod_tokens:
                 has_product_in_evidence = any(t in all_chunk_text for t in prod_tokens)
 
-        # Genuine unsupported check: query produces no retrieved chunks, scores below threshold, or specifies unknown subject/product without evidence
+        # Hybrid mode: do not stop when retrieval is weak. Continue to AI
+        # reasoning, but keep the result explicitly unverified unless supported
+        # by full-text/regulatory evidence.
         if (
             not retrieved_chunks
             or max_score < self.min_relevance_threshold
@@ -434,50 +512,33 @@ class BISRAGEngine:
             or (product_entity and not has_product_in_evidence and not has_std_code and not detection_res.is_supported)
         ):
             insufficient_evidence = True
-            warnings.append("No authoritative evidence found matching this query in the indexed BIS regulatory repository.")
-
-            abstain_answer = (
-                f"**Notice: Insufficient Regulatory Evidence**\n\n"
-                f"The verified Bureau of Indian Standards documentation currently indexed does not contain sufficient factual evidence to answer: **\"{query_clean}\"**.\n\n"
-                "**Guidance & Next Steps:**\n"
-                "1. If you are inquiring about a specific product, provide the exact technical specification or check the statutory [BIS Manak Online Standards Portal](https://www.services.bis.gov.in).\n"
-                "2. Indian Standards under the Compulsory Registration Scheme (CRS) or Quality Control Orders (QCO) are periodically updated by ministries including MeitY, DPIIT, and MNRE.\n"
-                "3. Consult official BIS technical division notices for unlisted or newly notified commodities."
-                + STATUTORY_DISCLAIMER_SUFFIX
+            warnings.append(
+                "No sufficiently relevant full-text BIS regulatory evidence was found. "
+                "The AI response may provide general product analysis, but regulatory applicability remains unverified."
             )
-
-            if catalogue_hits:
-                candidates_text = "\n\n**Catalogue matches to investigate (not confirmed applicable standards):**\n"
-                candidates_text += "\n".join(
-                    f"- **{hit['is_number']} — {hit['title']}**"
-                    + (f" ({hit['technical_department']})" if hit.get("technical_department") else "")
-                    for hit in catalogue_hits[:5]
-                )
-                candidates_text += (
-                    "\n\nThese are title/identifier matches from BIS's published-standards catalogue only. "
-                    "This catalogue does not prove that the standards apply to your product or that certification is compulsory. "
-                    "Check the official standard scope and current QCO/order before taking action: "
-                    "[BIS Know Your Standards](https://standards.bis.gov.in/website/know-your-standards), "
-                    "[BIS Scheme-I list](https://www.bis.gov.in/product-certification/products-under-compulsory-certification/scheme-i-mark-scheme/?lang=en), "
-                    "[Manak Online](https://www.manakonline.in/)."
-                )
-                abstain_answer += candidates_text
-            return {
-                "content": abstain_answer,
-                "sources": [citation.model_dump() for citation in citations],
-                "confidence": 0.0,
-                "insufficient_evidence": True,
-                "warnings": warnings
-            }
 
         # 6. Actual LLM Generation Stage
         active_provider = llm_provider_override or self.llm_provider
         is_unsupported_product = not detection_res.is_supported and not detection_res.is_exact_match
         if is_unsupported_product:
             warnings.append("Product classifier did not identify a catalog match; answer is based only on retrieved evidence and does not establish legal applicability.")
+        generation_instruction = (
+            HYBRID_FALLBACK_INSTRUCTION if insufficient_evidence else SYSTEM_INSTRUCTION
+        )
+        if insufficient_evidence:
+            generation_instruction += (
+                "\\n\\nHYBRID MODE OUTPUT REQUIREMENTS:\\n"
+                "- Do not refuse solely because no matching document was retrieved.\\n"
+                "- Explain what can be inferred about the product from its supplied features using general technical knowledge.\\n"
+                "- Put all general-knowledge search directions under a heading such as 'Unverified areas to investigate'.\\n"
+                "- Do not name or guess an IS number unless that exact identifier appears in supplied catalogue or regulatory evidence; even then label catalogue-only records as candidates.\\n"
+                "- State that QCO/mandatory status and legal applicability are not established.\\n"
+                "- Ask only the most important missing product questions.\\n"
+                "- If no useful inference is possible, say precisely what information is missing rather than fabricating an answer."
+            )
         gen_result = active_provider.generate(
             query=query_clean,
-            system_instruction=SYSTEM_INSTRUCTION,
+            system_instruction=generation_instruction,
             retrieved_chunks=generation_chunks,
             application_context=application_context
         )
@@ -485,9 +546,9 @@ class BISRAGEngine:
         # Calculate calibrated evidence confidence score (0.0 to 1.0)
         top_scores = [r.hybrid_score for r in regulatory_results[:2]]
         avg_top_score = sum(top_scores) / len(top_scores) if top_scores else 0.0
-        calibrated_confidence = round(min(avg_top_score / 1.5, 0.99), 2)
+        calibrated_confidence = 0.0 if insufficient_evidence else round(min(avg_top_score / 1.5, 0.99), 2)
         sources_out = [c.model_dump() for c in citations]
-        is_insufficient = False
+        is_insufficient = insufficient_evidence
 
         if not gen_result.is_success and gen_result.error_message:
             warnings.append(gen_result.error_message)
