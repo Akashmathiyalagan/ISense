@@ -120,3 +120,41 @@ def test_query_paraphrasing_consistency(test_engine):
     res1 = test_engine.answer_query(q1, llm_provider_override=mock_llm)
     res2 = test_engine.answer_query(q2, llm_provider_override=mock_llm)
     assert res1["sources"][0]["id"] == res2["sources"][0]["id"]
+
+
+def test_hybrid_mode_runs_ai_when_product_has_no_full_text_match(test_engine):
+    """Unknown product still reaches AI, but is labelled unverified without BIS evidence."""
+    from rag.llm_provider import BaseLLMProvider, LLMGenerationResult
+
+    class RecordingProvider(BaseLLMProvider):
+        def __init__(self):
+            self.called = False
+            self.instruction = ""
+            self.chunks = None
+
+        def generate(self, query, system_instruction, retrieved_chunks, application_context=None):
+            self.called = True
+            self.instruction = system_instruction
+            self.chunks = list(retrieved_chunks)
+            return LLMGenerationResult(
+                text="Unverified product analysis: inspect the product's materials, power source and intended use.",
+                is_success=True,
+                provider="RecordingProvider"
+            )
+
+    provider = RecordingProvider()
+    response = test_engine.answer_query(
+        "I manufacture a handmade woven jute meditation stool with a removable natural-fibre cushion.",
+        llm_provider_override=provider
+    )
+
+    assert provider.called is True
+    assert "UNVERIFIED" in provider.instruction
+    assert response["insufficient_evidence"] is True
+    assert response["confidence"] == 0.0
+    assert "AI-assisted guidance only" in response["content"]
+    assert "not a verified BIS requirement" in response["content"]
+    assert all(
+        source["verification_status"] == "catalogue_metadata_only"
+        for source in response["sources"]
+    )
