@@ -555,6 +555,27 @@ class BISRAGEngine:
 
         # Append statutory disclaimer if not already included
         final_content = _sanitize_internal_chunk_ids(gen_result.text, generation_chunks)
+
+        if insufficient_evidence:
+            final_content = (
+                "**Insufficient Regulatory Evidence — AI-assisted guidance only**\\n\\n"
+                "The indexed BIS documents did not establish regulatory applicability for this exact inquiry. "
+                "The following AI analysis is not a verified BIS requirement or legal determination.\\n\\n"
+                + final_content
+            )
+            if catalogue_hits:
+                candidate_lines = [
+                    f"- **{hit.get('is_number', 'Unnumbered record')} — {hit.get('title', 'Title unavailable')}**"
+                    for hit in catalogue_hits[:5]
+                ]
+                final_content += (
+                    "\\n\\n**BIS catalogue candidates to investigate (not confirmed applicable standards):**\\n"
+                    + "\\n".join(candidate_lines)
+                    + "\\n\\nThese catalogue records provide identifiers and titles only. They do not prove product scope, "
+                    "current validity, QCO/mandatory status, exemptions, test requirements or applicability. "
+                    "Verify the current official standard scope and applicable Gazette/QCO notifications."
+                )
+
         if "Statutory Boundary Notice" not in final_content and "ISense is an independent" not in final_content:
             final_content += STATUTORY_DISCLAIMER_SUFFIX
 
