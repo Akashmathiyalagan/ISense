@@ -153,6 +153,31 @@ HYBRID_FALLBACK_INSTRUCTION = SYSTEM_INSTRUCTION.replace(
     "1. Use supplied source_evidence as the sole authority for verified regulatory claims. When evidence is absent or incomplete, you MAY use general technical knowledge to explain product characteristics, likely regulatory search directions, risks, and follow-up questions. Do NOT invent or assert an IS number, clause, QCO, mandatory status, exemption, test limit, fee, timeline, form, or official URL. Any general-knowledge suggestion must be labelled UNVERIFIED and must not be presented as a BIS requirement."
 )
 
+
+def _guard_unverified_standard_references(text: str, chunks: List[KnowledgeChunk]) -> str:
+    """
+    Prevent the model from introducing an IS number that was not present in
+    retrieved regulatory evidence or BIS catalogue candidate records.
+    """
+    allowed_numbers = set()
+    for chunk in chunks:
+        allowed_numbers.update(
+            re.findall(r"\\bIS\\s*(\\d{2,6})", chunk.standard_code or "", re.IGNORECASE)
+        )
+
+    def replace_unverified(match):
+        number = match.group(1)
+        if number not in allowed_numbers:
+            return "an unverified Indian Standard candidate"
+        return match.group(0)
+
+    return re.sub(
+        r"\\bIS\\s*(\\d{2,6})(?:\\s*\\([^)]*\\))?(?:\\s*:\\s*\\d{4})?",
+        replace_unverified,
+        text or "",
+        flags=re.IGNORECASE
+    )
+
 class BISRAGEngine:
     def __init__(
         self,
@@ -557,6 +582,7 @@ class BISRAGEngine:
         final_content = _sanitize_internal_chunk_ids(gen_result.text, generation_chunks)
 
         if insufficient_evidence:
+            final_content = _guard_unverified_standard_references(final_content, generation_chunks)
             final_content = (
                 "**Insufficient Regulatory Evidence — AI-assisted guidance only**\n\n"
                 "The indexed BIS documents did not establish regulatory applicability for this exact inquiry. "
