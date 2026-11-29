@@ -162,7 +162,7 @@ def _guard_unverified_standard_references(text: str, chunks: List[KnowledgeChunk
     allowed_numbers = set()
     for chunk in chunks:
         allowed_numbers.update(
-            re.findall(r"\\bIS\\s*(\\d{2,6})", chunk.standard_code or "", re.IGNORECASE)
+            re.findall(r"\bIS\s*(\d{2,6})", chunk.standard_code or "", re.IGNORECASE)
         )
 
     def replace_unverified(match):
@@ -172,7 +172,7 @@ def _guard_unverified_standard_references(text: str, chunks: List[KnowledgeChunk
         return match.group(0)
 
     return re.sub(
-        r"\\bIS\\s*(\\d{2,6})(?:\\s*\\([^)]*\\))?(?:\\s*:\\s*\\d{4})?",
+        r"\bIS\s*(\d{2,6})(?:\s*\([^)]*\))?(?:\s*:\s*\d{4})?",
         replace_unverified,
         text or "",
         flags=re.IGNORECASE
