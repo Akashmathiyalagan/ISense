@@ -1,0 +1,26 @@
+name: Deploy ISense to Instabox
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isense-instabox-main-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy main on Instabox
+    runs-on: [self-hosted, linux, x64, isense-bis]
+    timeout-minutes: 30
+    steps:
+      - name: Deploy latest main to Docker Compose
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          /usr/local/sbin/isense-deploy-main
