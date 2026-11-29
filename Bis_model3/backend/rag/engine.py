@@ -114,7 +114,7 @@ def _build_expanded_search_queries(query: str, application_context: Optional[Dic
     # Questionnaire prompts often include labelled, independently searchable
     # product attributes. Keep useful values but omit generic workflow labels.
     for line in raw.splitlines():
-        line = re.sub(r"^\\s*[-*]\\s*", "", line).strip()
+        line = re.sub(r"^\s*[-*]\s*", "", line).strip()
         if ":" in line:
             label, value = line.split(":", 1)
             label = label.strip().lower()
@@ -137,7 +137,7 @@ def _build_expanded_search_queries(query: str, application_context: Optional[Dic
     unique = []
     seen = set()
     for item in candidates:
-        item = re.sub(r"\\s+", " ", str(item)).strip()
+        item = re.sub(r"\s+", " ", str(item)).strip()
         key = item.casefold()
         if item and key not in seen:
             seen.add(key)
@@ -527,13 +527,13 @@ class BISRAGEngine:
         )
         if insufficient_evidence:
             generation_instruction += (
-                "\\n\\nHYBRID MODE OUTPUT REQUIREMENTS:\\n"
-                "- Do not refuse solely because no matching document was retrieved.\\n"
-                "- Explain what can be inferred about the product from its supplied features using general technical knowledge.\\n"
-                "- Put all general-knowledge search directions under a heading such as 'Unverified areas to investigate'.\\n"
-                "- Do not name or guess an IS number unless that exact identifier appears in supplied catalogue or regulatory evidence; even then label catalogue-only records as candidates.\\n"
-                "- State that QCO/mandatory status and legal applicability are not established.\\n"
-                "- Ask only the most important missing product questions.\\n"
+                "\n\nHYBRID MODE OUTPUT REQUIREMENTS:\n"
+                "- Do not refuse solely because no matching document was retrieved.\n"
+                "- Explain what can be inferred about the product from its supplied features using general technical knowledge.\n"
+                "- Put all general-knowledge search directions under a heading such as 'Unverified areas to investigate'.\n"
+                "- Do not name or guess an IS number unless that exact identifier appears in supplied catalogue or regulatory evidence; even then label catalogue-only records as candidates.\n"
+                "- State that QCO/mandatory status and legal applicability are not established.\n"
+                "- Ask only the most important missing product questions.\n"
                 "- If no useful inference is possible, say precisely what information is missing rather than fabricating an answer."
             )
         gen_result = active_provider.generate(
@@ -558,9 +558,9 @@ class BISRAGEngine:
 
         if insufficient_evidence:
             final_content = (
-                "**Insufficient Regulatory Evidence — AI-assisted guidance only**\\n\\n"
+                "**Insufficient Regulatory Evidence — AI-assisted guidance only**\n\n"
                 "The indexed BIS documents did not establish regulatory applicability for this exact inquiry. "
-                "The following AI analysis is not a verified BIS requirement or legal determination.\\n\\n"
+                "The following AI analysis is not a verified BIS requirement or legal determination.\n\n"
                 + final_content
             )
             if catalogue_hits:
@@ -569,9 +569,9 @@ class BISRAGEngine:
                     for hit in catalogue_hits[:5]
                 ]
                 final_content += (
-                    "\\n\\n**BIS catalogue candidates to investigate (not confirmed applicable standards):**\\n"
-                    + "\\n".join(candidate_lines)
-                    + "\\n\\nThese catalogue records provide identifiers and titles only. They do not prove product scope, "
+                    "\n\n**BIS catalogue candidates to investigate (not confirmed applicable standards):**\n"
+                    + "\n".join(candidate_lines)
+                    + "\n\nThese catalogue records provide identifiers and titles only. They do not prove product scope, "
                     "current validity, QCO/mandatory status, exemptions, test requirements or applicability. "
                     "Verify the current official standard scope and applicable Gazette/QCO notifications."
                 )
