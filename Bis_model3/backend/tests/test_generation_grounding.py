@@ -137,7 +137,7 @@ def test_hybrid_mode_runs_ai_when_product_has_no_full_text_match(test_engine):
             self.instruction = system_instruction
             self.chunks = list(retrieved_chunks)
             return LLMGenerationResult(
-                text="Unverified product analysis: inspect the product's materials, power source and intended use.",
+                text="Unverified product analysis: this may fall under IS 99999:2025. Inspect the product's materials, power source and intended use.",
                 is_success=True,
                 provider="RecordingProvider"
             )
@@ -154,6 +154,7 @@ def test_hybrid_mode_runs_ai_when_product_has_no_full_text_match(test_engine):
     assert response["confidence"] == 0.0
     assert "AI-assisted guidance only" in response["content"]
     assert "not a verified BIS requirement" in response["content"]
+    assert "IS 99999" not in response["content"]
     assert all(
         source["verification_status"] == "catalogue_metadata_only"
         for source in response["sources"]
