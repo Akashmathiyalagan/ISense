@@ -973,7 +973,7 @@ class ConversationalBISAssistant:
         is_comparison_query = any(w in q_lower for w in ["compare", "comparison", "difference between", "versus", " vs "])
 
         standard_product_domain = {
-            "IS 9873": ["toy", "toys", "rc car", "remote control car", "remote control toy", "game", "doll"],
+            "IS 9873": ["toy", "toys", "remote control toy", "game", "doll"],
             "IS 16102": ["led", "lamp", "bulb", "lighting", "tube light"],
             "IS 4151": ["helmet", "headgear", "motorcycle helmet", "two-wheeler"],
             "IS 374": ["fan", "ceiling fan", "bldc"],
