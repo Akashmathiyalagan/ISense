@@ -539,8 +539,8 @@ class BISRAGEngine:
         if (
             not retrieved_chunks
             or max_score < self.min_relevance_threshold
-            or (distinctive_subject_terms and len(matched_subject_terms) == 0 and not has_std_code and not detection_res.is_supported)
-            or (product_entity and not has_product_in_evidence and not has_std_code and not detection_res.is_supported)
+            or (distinctive_subject_terms and len(matched_subject_terms) == 0 and not has_std_code)
+            or (product_entity and not has_product_in_evidence and not has_std_code)
         ):
             insufficient_evidence = True
             warnings.append(
