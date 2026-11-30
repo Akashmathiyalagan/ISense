@@ -125,8 +125,8 @@ def test_turn3_replying_manufactured_in_india_preserves_led_context_and_gives_ch
     assert "CRS" in content3 or "Compulsory Registration" in content3
 
 
-def test_rc_car_testing_retrieves_testing_evidence_not_application_checklist():
-    """Case 5: A question about RC-car testing retrieves technical testing evidence rather than an application checklist."""
+def test_rc_car_testing_does_not_assume_childrens_toy_scope():
+    """An RC car is not automatically a children's toy; do not assert IS 9873 without intended-use evidence."""
     conv_id = f"test-rc-{uuid.uuid4().hex[:8]}"
     res = conversational_assistant.process_turn(
         conversation_id=conv_id,
@@ -134,13 +134,12 @@ def test_rc_car_testing_retrieves_testing_evidence_not_application_checklist():
         channel="web"
     )
 
-    content = res["content"]
-    # Must retrieve technical toy standard IS 9873 (Part 1) : 2019
-    assert "IS 9873" in content
-    # Should contain technical clauses rather than an application checklist
-    assert ("Clause" in content or "mechanical" in content.lower() or "safety" in content.lower())
-    assert "First, what product do you want to register?" not in content
-
+    state = conversation_store.get(conv_id)
+    assert state.product_name == "rc car"
+    assert state.candidate_standard is None
+    assert res["insufficient_evidence"] is True
+    assert "IS 9873" not in res["content"]
+    assert "First, what product do you want to register?" not in res["content"]
 
 def test_internal_chunk_ids_never_appear_in_response():
     """Case 7: Internal chunk IDs never appear in user-facing responses."""
