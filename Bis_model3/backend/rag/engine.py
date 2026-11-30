@@ -601,7 +601,7 @@ class BISRAGEngine:
                     for hit in catalogue_hits[:5]
                 ]
                 final_content += (
-                    "\n\n**BIS catalogue candidates to investigate (not confirmed applicable standards):**\n"
+                    "\n\n**Catalogue matches to investigate (BIS catalogue candidates only — not confirmed applicable standards):**\n"
                     + "\n".join(candidate_lines)
                     + "\n\nThese catalogue records provide identifiers and titles only. They do not prove product scope, "
                     "current validity, QCO/mandatory status, exemptions, test requirements or applicability. "
