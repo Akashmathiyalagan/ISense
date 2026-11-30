@@ -518,7 +518,13 @@ class BISRAGEngine:
         distinctive_subject_terms = [w for w in query_words if w not in GENERIC_REGULATORY_TERMS and len(w) > 2]
 
         has_std_code = bool(re.search(r'\b(?:IS|is)\s*[:\-]?\s*\d{3,5}\b', query_clean) or re.search(r'\b\d{4,5}\b', query_clean))
-        all_chunk_text = " ".join([f"{c.standard_code} {c.standard_title} {c.content}".lower() for c in generation_chunks])
+        # Catalogue metadata can suggest candidate standards, but it is not technical
+        # regulatory evidence. Only indexed regulatory-document chunks may satisfy
+        # the evidence relevance checks below.
+        all_chunk_text = " ".join(
+            f"{chunk.standard_code} {chunk.standard_title} {chunk.content}".lower()
+            for chunk in retrieved_chunks
+        )
         matched_subject_terms = [t for t in distinctive_subject_terms if t in all_chunk_text]
 
         has_product_in_evidence = True
@@ -533,8 +539,8 @@ class BISRAGEngine:
         if (
             not retrieved_chunks
             or max_score < self.min_relevance_threshold
-            or (distinctive_subject_terms and len(matched_subject_terms) == 0 and not has_std_code and not detection_res.is_supported)
-            or (product_entity and not has_product_in_evidence and not has_std_code and not detection_res.is_supported)
+            or (distinctive_subject_terms and len(matched_subject_terms) == 0 and not has_std_code)
+            or (product_entity and not has_product_in_evidence and not has_std_code)
         ):
             insufficient_evidence = True
             warnings.append(

@@ -125,8 +125,8 @@ def test_turn3_replying_manufactured_in_india_preserves_led_context_and_gives_ch
     assert "CRS" in content3 or "Compulsory Registration" in content3
 
 
-def test_rc_car_testing_retrieves_testing_evidence_not_application_checklist():
-    """Case 5: A question about RC-car testing retrieves technical testing evidence rather than an application checklist."""
+def test_rc_car_testing_does_not_assume_childrens_toy_scope():
+    """An RC car is not automatically a children's toy; do not assert IS 9873 without intended-use evidence."""
     conv_id = f"test-rc-{uuid.uuid4().hex[:8]}"
     res = conversational_assistant.process_turn(
         conversation_id=conv_id,
@@ -134,13 +134,12 @@ def test_rc_car_testing_retrieves_testing_evidence_not_application_checklist():
         channel="web"
     )
 
-    content = res["content"]
-    # Must retrieve technical toy standard IS 9873 (Part 1) : 2019
-    assert "IS 9873" in content
-    # Should contain technical clauses rather than an application checklist
-    assert ("Clause" in content or "mechanical" in content.lower() or "safety" in content.lower())
-    assert "First, what product do you want to register?" not in content
-
+    state = conversation_store.get(conv_id)
+    assert state.product_name == "rc car"
+    assert state.candidate_standard is None
+    assert res["insufficient_evidence"] is True
+    assert "IS 9873" not in res["content"]
+    assert "First, what product do you want to register?" not in res["content"]
 
 def test_internal_chunk_ids_never_appear_in_response():
     """Case 7: Internal chunk IDs never appear in user-facing responses."""
@@ -190,7 +189,7 @@ def test_website_and_whatsapp_conversations_retain_context_independently():
     # WhatsApp session state
     wa_state = conversation_store.get(wa_id)
     assert wa_state.product_name == "rc car"
-    assert "IS 9873" in (wa_state.candidate_standard or "")
+    assert wa_state.candidate_standard is None
 
 
 def test_new_conversation_starts_without_inheriting_prior_details():
@@ -210,38 +209,15 @@ def test_new_conversation_starts_without_inheriting_prior_details():
     assert state2.product_name is None
 
 
-def test_website_ai_chat_api_endpoint():
-    """Case 10: Existing /api/ai/chat endpoint works with multi-turn conversations."""
+def test_website_ai_chat_api_endpoint_requires_authentication():
+    """Private applicant conversations must not be accessible without authentication."""
     session_id = f"api-test-{uuid.uuid4().hex[:8]}"
-
-    # Turn 1
-    resp1 = client.post("/api/ai/chat", json={
+    response = client.post("/api/ai/chat", json={
         "message": "What are all the documents needed to register my product?",
         "conversationId": session_id
     })
-    assert resp1.status_code == 200
-    data1 = resp1.json()
-    assert "First, what product do you want to register?" in data1["content"]
-    assert data1["conversationId"] == session_id
-
-    # Turn 2
-    resp2 = client.post("/api/ai/chat", json={
-        "message": "LED bulb",
-        "conversationId": session_id
-    })
-    assert resp2.status_code == 200
-    data2 = resp2.json()
-    assert "manufactured in India or imported" in data2["content"]
-
-    # Turn 3
-    resp3 = client.post("/api/ai/chat", json={
-        "message": "Manufactured in India.",
-        "conversationId": session_id
-    })
-    assert resp3.status_code == 200
-    data3 = resp3.json()
-    assert "IS 16102" in data3["content"]
-    assert "3. Required Document Checklist" in data3["content"]
+    assert response.status_code == 401
+    assert "Authentication required" in response.json()["detail"]
 
 
 # ==============================================================================
@@ -251,8 +227,9 @@ def test_website_ai_chat_api_endpoint():
 def test_regression_rc_car_to_steel_water_bottle_product_change_and_no_is9873_leak():
     """
     Regression Test (Requirements 3, 4, 6, 7 & 10):
-    1. User asks about RC car -> retrieves IS 9873 toy-safety evidence.
-    2. User then says: 'I made a steel water bottle'.
+    1. User asks about an RC car without stating intended age group/use.
+    2. IS 9873 is not assigned until children's-toy scope is established.
+    3. User then says: 'I made a steel water bottle'.
     3. Product context changes from RC car to steel water bottle.
     4. Does NOT inherit IS 9873 or toy safety clauses.
     5. Returns transparent limitation / clarification without inventing standards or fees.
@@ -266,10 +243,11 @@ def test_regression_rc_car_to_steel_water_bottle_product_change_and_no_is9873_le
         channel="web"
     )
     content1 = res1["content"]
-    assert "IS 9873" in content1
+    assert "IS 9873" not in content1
     state1 = conversation_store.get(conv_id)
     assert state1.product_name == "rc car"
-    assert "9873" in (state1.candidate_standard or "")
+    assert state1.candidate_standard is None
+    assert res1.get("insufficient_evidence") is True
 
     # Turn 2: User switches product to steel water bottle
     res2 = conversational_assistant.process_turn(
@@ -400,8 +378,8 @@ def test_regression_multi_product_sequence_switch():
     res1 = conversational_assistant.process_turn(conv_id, "rc car")
     state1 = conversation_store.get(conv_id)
     assert state1.product_name == "rc car"
-    assert "9873" in (state1.candidate_standard or "")
-    assert "IS 9873" in res1["content"]
+    assert state1.candidate_standard is None
+    assert "IS 9873" not in res1["content"]
 
     # Step 2: water bottle
     res2 = conversational_assistant.process_turn(conv_id, "water bottle")
