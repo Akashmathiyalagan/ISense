@@ -537,7 +537,8 @@ def extract_product_entity(query: str) -> Tuple[Optional[str], Optional[Dict[str
     transition_patterns = [
         r"(?:now\s+tell\s+me\s+about|tell\s+me\s+about|what\s+about|how\s+about|switch\s+to|what\s+for)\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$|\bfor\b|\bin\b|\bunders?\b)",
         r"(?:i\s+(?:made|make|manufacture|produce|sell)|we\s+(?:make|manufacture|produce|sell)|our\s+product\s+is)\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$|\bfor\b|\bin\b|\bunders?\b)",
-        r"(?:standard\s+for|certification\s+for|documents?\s+(?:for|needed\s+for|required\s+for)|tests?\s+(?:for|required\s+for)|testing\s+(?:for|requirements?\s+for))\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
+        r"(?:standard\s+for|certification\s+for|documents?\s+(?:for|needed\s+for|required\s+for)|tests?\s+(?:(?:are|is)\s+)?(?:for|required\s+for)|testing\s+(?:for|requirements?\s+for))\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
+        r"^([a-zA-Z0-9\s\-_]+?)\s+(?:testing|test|tests)\s+(?:requirements?|needed|required)(?:\?|\.|\,|$)",
         r"(?:what\s+standard\s+(?:covers|applies\s+to)|which\s+standard\s+(?:covers|applies\s+to)|standards?\s+(?:covering|applies\s+to))\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
         r"(?:is\s+)?(?:bis\s+)?(?:certification|license|registration)\s+(?:needed|required|mandatory)?\s+(?:for|on)?\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
     ]
