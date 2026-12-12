@@ -35,11 +35,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ onCloseMobile }) => {
   const navLinks = [
     { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { to: '/applications', label: 'Applications', icon: FileText },
-    { to: '/product-assessment', label: 'Product Assessment', icon: Sparkles, badge: 'AI' },
+    { to: '/product-assessment', label: 'Product Assessment', icon: Sparkles },
     { to: '/standards', label: 'BIS Standards', icon: Search },
     { to: '/requirements', label: 'Requirements', icon: CheckSquare },
     { to: '/documents', label: 'Documents', icon: FolderOpen },
-    { to: '/ai-assistant', label: 'AI Assistant', icon: Bot, badge: 'RAG' },
+    { to: '/ai-assistant', label: 'AI Assistant', icon: Bot },
     { to: '/tracking', label: 'Tracking', icon: Compass },
     { to: '/profile', label: 'Profile', icon: User },
     { to: '/settings', label: 'Settings', icon: Settings },
@@ -102,11 +102,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ onCloseMobile }) => {
                 <Icon className="w-4 h-4 shrink-0" />
                 <span>{item.label}</span>
               </div>
-              {item.badge && (
-                <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-blue-100/70 text-blue-700">
-                  {item.badge}
-                </span>
-              )}
             </NavLink>
           );
         })}
