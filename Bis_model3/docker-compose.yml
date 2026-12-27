@@ -3,6 +3,8 @@ services:
     image: postgres:16-alpine
     container_name: isense_postgres_db
     restart: always
+    cpus: 0.5
+    mem_limit: 512m
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-isense}
       POSTGRES_USER: ${POSTGRES_USER:-isense}
@@ -22,6 +24,8 @@ services:
       dockerfile: Dockerfile
     container_name: isense_rag_backend
     restart: always
+    cpus: 1.0
+    mem_limit: 1024m
     depends_on:
       postgres:
         condition: service_healthy
@@ -75,6 +79,8 @@ services:
       dockerfile: Dockerfile
     container_name: isense_web_frontend
     restart: always
+    cpus: 0.25
+    mem_limit: 128m
     ports:
       - "8080:80"
     depends_on:

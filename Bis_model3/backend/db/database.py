@@ -220,6 +220,28 @@ def get_db() -> Generator[Session, None, None]:
         session.close()
 
 
+@contextmanager
+def get_rls_db(user_id: str, role: str) -> Generator[Session, None, None]:
+    """Yield a PostgreSQL session scoped to non-superuser `isense_app` with RLS context."""
+    eng = get_engine()
+    if eng is None:
+        raise RuntimeError("PostgreSQL DATABASE_URL is not configured.")
+    session = SessionLocal()
+    try:
+        if _active_connection_mode == "transaction_pooler":
+            session.execute(text(f"SET LOCAL statement_timeout = {int(_active_statement_timeout_ms)}"))
+        session.execute(text("SET LOCAL ROLE isense_app"))
+        session.execute(text("SELECT set_config('app.current_user_id', :uid, true)"), {"uid": str(user_id or "")})
+        session.execute(text("SELECT set_config('app.current_role', :rl, true)"), {"rl": str(role or "manufacturer")})
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
 def check_db_health() -> Dict[str, Any]:
     eng = get_engine()
     if eng is None:

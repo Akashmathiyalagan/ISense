@@ -56,6 +56,7 @@ from db.database import (
     check_db_health,
     get_database_url,
     get_db,
+    get_rls_db,
     init_db_engine,
     validate_database_config,
 )
@@ -120,11 +121,23 @@ def sanitize_user(user_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # Production structured logging
+import contextvars
+
+_correlation_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("correlation_id", default="-")
+
+
+class _CorrelationLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.correlation_id = _correlation_id_ctx.get("-")
+        return True
+
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("isense_backend")
+logger.addFilter(_CorrelationLogFilter())
 
 is_production_environment = (
     os.getenv("APP_ENV", "development").strip().lower() == "production"
@@ -171,6 +184,8 @@ def _record_route_metric(route_key: str, duration_ms: float, status_code: int) -
         import threading as _th
         _perf_lock = _th.Lock()
     with _perf_lock:
+        if route_key not in _route_latencies and len(_route_latencies) >= 300:
+            route_key = "OVERFLOW"
         buf = _route_latencies.setdefault(route_key, deque(maxlen=200))
         buf.append(duration_ms)
         if status_code >= 500:
@@ -204,10 +219,17 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 @app.middleware("http")
 async def request_diagnostics_middleware(request: Request, call_next):
     corr_id = (request.headers.get("x-correlation-id") or request.headers.get("x-request-id") or f"req-{uuid.uuid4().hex[:12]}").strip()
+    request.state.correlation_id = corr_id
+    ctx_tok = _correlation_id_ctx.set(corr_id)
     t0 = time.perf_counter()
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    finally:
+        _correlation_id_ctx.reset(ctx_tok)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    route_key = f"{request.method} {request.url.path}"
+    matched_route = request.scope.get("route")
+    route_tpl = getattr(matched_route, "path", None) if matched_route else None
+    route_key = f"{request.method} {route_tpl or 'UNMATCHED'}"
     _record_route_metric(route_key, elapsed_ms, response.status_code)
     response.headers["X-Correlation-ID"] = corr_id
     response.headers["X-Response-Time-Ms"] = str(elapsed_ms)
@@ -1121,6 +1143,8 @@ class _SlidingWindowRateLimiter:
 _api_rate_limiter = _SlidingWindowRateLimiter()
 _login_rate_limiter = _SlidingWindowRateLimiter()
 _failed_login_tracker = _SlidingWindowRateLimiter()
+_chat_rate_limiter = _SlidingWindowRateLimiter()
+_upload_rate_limiter = _SlidingWindowRateLimiter()
 
 
 def _get_client_ip(request: Optional[Request]) -> str:
@@ -4326,6 +4350,14 @@ async def upload_document(
     target_app = require_application_access(applicationId, current_user)
     applicationId = target_app["id"]
 
+    uid_rl = current_user.get("id") if current_user else "anon"
+    if not _upload_rate_limiter.allow(f"upload:{uid_rl}", 20, 60):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many document uploads. Please wait a minute before uploading again.",
+            headers={"Retry-After": "60"},
+        )
+
     clean_category = (category or "").strip()
     if not clean_category:
         raise HTTPException(status_code=400, detail="Document category is required.")
@@ -4344,16 +4376,24 @@ async def upload_document(
             detail=f"Unsupported file format '{ext}'. Accepted formats include PDF, DOC/DOCX, XLS/XLSX, JPG, PNG, WEBP, MP4, MOV, and WEBM."
         )
 
-    # Read and validate size, signature, and MIME
-    content_bytes = await file.read()
+    # Read and validate size in chunks, signature, and MIME
     is_video = ext in {".mp4", ".mov", ".webm"}
     size_limit = MAX_VIDEO_SIZE_BYTES if is_video else MAX_FILE_SIZE_BYTES
-    if len(content_bytes) > size_limit:
-        limit_mb = 50 if is_video else 15
-        raise HTTPException(
-            status_code=400,
-            detail=f"File exceeds the {limit_mb} MB limit for this file type. Please upload a smaller file."
-        )
+    limit_mb = 50 if is_video else 15
+    chunks: List[bytes] = []
+    total_read = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > size_limit:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File exceeds the {limit_mb} MB limit for this file type. Please upload a smaller file."
+            )
+        chunks.append(chunk)
+    content_bytes = b"".join(chunks)
 
     validation_error = _validate_upload_content(ext, file.content_type, content_bytes)
     if validation_error:
@@ -4451,61 +4491,62 @@ async def upload_document(
             d for d in documents_db
             if d.get("applicationId", "").lower() == applicationId.lower() and d.get("status") != "Replaced"
         ]
-        src_registry = getattr(rag_engine, "source_registry", None) if rag_engine else None
-        intel = await asyncio.to_thread(
-            run_document_intelligence_pipeline,
-            doc=new_doc,
-            app=target_app,
-            requirement=target_req,
-            app_docs=app_docs_snapshot,
-            source_registry=src_registry,
-        )
-        new_doc["intelligence"] = intel
-        new_doc["validationStatus"] = intel["decision"]["validationStatus"]
-        new_doc["detectedType"] = intel["classification"]["predictedType"]
-        combined_warnings = []
-        if suitability_warning:
-            combined_warnings.append(suitability_warning)
-        if intel["classification"].get("isUnsuitable") or intel["classification"].get("categoryMatchesSelection") is False:
-            for cw in intel["classification"].get("warnings") or []:
-                if cw not in combined_warnings:
-                    combined_warnings.append(cw)
-        if combined_warnings:
-            new_doc["classificationWarning"] = " ".join(combined_warnings)
-        if intel["decision"]["validationStatus"] in {"REJECTED_AS_UNSUITABLE", "EXTRACTION_FAILED", "ACTION_REQUIRED"}:
-            failed = intel["decision"].get("failedChecks") or []
-            new_doc["verificationNote"] = failed[0] if failed else intel["decision"].get("recommendedAction")
 
-        with state_lock:
-            documents_db.insert(0, new_doc)
-            act_title = f"Document Replaced: {category}" if replaced_doc else f"Document Uploaded: {category}"
-            act = {
-                "id": f"act-{uuid.uuid4().hex[:6]}",
-                "applicationId": applicationId,
-                "title": act_title,
-                "description": f"{original_filename} ({formatted_size}) submitted.",
-                "timestamp": "Just now",
-                "type": "document_upload",
-                "actor": actor_name
-            }
-            activities_db.insert(0, act)
-            try:
-                recalculate_app(applicationId)
-                save_state_strict()
-            except Exception:
-                documents_db[:] = [d for d in documents_db if d.get("id") != doc_id]
-                activities_db[:] = [x for x in activities_db if x.get("id") != act["id"]]
-                recalculate_app(applicationId)
-                if os.path.exists(saved_path):
-                    try:
-                        os.remove(saved_path)
-                    except OSError:
-                        pass
-                logger.exception("Failed to persist document metadata.")
-                raise HTTPException(
-                    status_code=500,
-                    detail="Document metadata could not be saved. Please try again."
-                )
+    src_registry = getattr(rag_engine, "source_registry", None) if rag_engine else None
+    intel = await asyncio.to_thread(
+        run_document_intelligence_pipeline,
+        doc=new_doc,
+        app=target_app,
+        requirement=target_req,
+        app_docs=app_docs_snapshot,
+        source_registry=src_registry,
+    )
+    new_doc["intelligence"] = intel
+    new_doc["validationStatus"] = intel["decision"]["validationStatus"]
+    new_doc["detectedType"] = intel["classification"]["predictedType"]
+    combined_warnings = []
+    if suitability_warning:
+        combined_warnings.append(suitability_warning)
+    if intel["classification"].get("isUnsuitable") or intel["classification"].get("categoryMatchesSelection") is False:
+        for cw in intel["classification"].get("warnings") or []:
+            if cw not in combined_warnings:
+                combined_warnings.append(cw)
+    if combined_warnings:
+        new_doc["classificationWarning"] = " ".join(combined_warnings)
+    if intel["decision"]["validationStatus"] in {"REJECTED_AS_UNSUITABLE", "EXTRACTION_FAILED", "ACTION_REQUIRED"}:
+        failed = intel["decision"].get("failedChecks") or []
+        new_doc["verificationNote"] = failed[0] if failed else intel["decision"].get("recommendedAction")
+
+    with state_lock:
+        documents_db.insert(0, new_doc)
+        act_title = f"Document Replaced: {category}" if replaced_doc else f"Document Uploaded: {category}"
+        act = {
+            "id": f"act-{uuid.uuid4().hex[:6]}",
+            "applicationId": applicationId,
+            "title": act_title,
+            "description": f"{original_filename} ({formatted_size}) submitted.",
+            "timestamp": "Just now",
+            "type": "document_upload",
+            "actor": actor_name
+        }
+        activities_db.insert(0, act)
+        try:
+            recalculate_app(applicationId)
+            save_state_strict()
+        except Exception:
+            documents_db[:] = [d for d in documents_db if d.get("id") != doc_id]
+            activities_db[:] = [x for x in activities_db if x.get("id") != act["id"]]
+            recalculate_app(applicationId)
+            if os.path.exists(saved_path):
+                try:
+                    os.remove(saved_path)
+                except OSError:
+                    pass
+            logger.exception("Failed to persist document metadata.")
+            raise HTTPException(
+                status_code=500,
+                detail="Document metadata could not be saved. Please try again."
+            )
 
     up_audit = _record_audit_log(
         actor=current_user,
@@ -5337,6 +5378,13 @@ async def ai_chat(
     user_id = current_user.get("id")
     if not user_id:
         raise HTTPException(status_code=401, detail="Invalid authenticated user.")
+
+    if not _chat_rate_limiter.allow(f"chat:{user_id}", 30, 60):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many AI chat requests. Please wait a minute before sending more queries.",
+            headers={"Retry-After": "60"},
+        )
 
     app_context = None
     if payload.applicationId:
@@ -7647,7 +7695,7 @@ def register_push_subscription(
         raise HTTPException(status_code=422, detail="Invalid Web Push subscription payload.")
     if not get_database_url():
         raise HTTPException(status_code=503, detail="Database persistence required for push subscriptions.")
-    with get_db() as pg_session:
+    with get_rls_db(current_user["id"], normalize_role(current_user)) as pg_session:
         sub = PostgresRepository.upsert_push_subscription_tx(
             pg_session,
             user_id=current_user["id"],
@@ -7668,7 +7716,7 @@ def remove_push_subscription(
         raise HTTPException(status_code=401, detail="Authentication required.")
     if not get_database_url():
         return {"deactivated": 0}
-    with get_db() as pg_session:
+    with get_rls_db(current_user["id"], normalize_role(current_user)) as pg_session:
         count = PostgresRepository.deactivate_push_subscription_tx(
             pg_session,
             user_id=current_user["id"],
@@ -7688,7 +7736,7 @@ def admin_list_notification_deliveries(
     require_permission(current_user, "manage_security_alerts")
     if not get_database_url():
         return {"deliveries": [], "capabilities": get_channel_capabilities()}
-    with get_db() as pg_session:
+    with get_rls_db(current_user["id"], normalize_role(current_user)) as pg_session:
         rows = PostgresRepository.list_deliveries_admin_tx(
             pg_session,
             channel=channel,
@@ -7780,7 +7828,7 @@ def register_push_subscription(
         raise HTTPException(status_code=422, detail="Invalid Web Push subscription payload.")
     if not get_database_url():
         raise HTTPException(status_code=503, detail="Database persistence required for push subscriptions.")
-    with get_db() as pg_session:
+    with get_rls_db(current_user["id"], normalize_role(current_user)) as pg_session:
         sub = PostgresRepository.upsert_push_subscription_tx(
             pg_session,
             user_id=current_user["id"],
@@ -7801,7 +7849,7 @@ def remove_push_subscription(
         raise HTTPException(status_code=401, detail="Authentication required.")
     if not get_database_url():
         return {"deactivated": 0}
-    with get_db() as pg_session:
+    with get_rls_db(current_user["id"], normalize_role(current_user)) as pg_session:
         count = PostgresRepository.deactivate_push_subscription_tx(
             pg_session,
             user_id=current_user["id"],
@@ -7821,7 +7869,7 @@ def admin_list_notification_deliveries(
     require_permission(current_user, "manage_security_alerts")
     if not get_database_url():
         return {"deliveries": [], "capabilities": get_channel_capabilities()}
-    with get_db() as pg_session:
+    with get_rls_db(current_user["id"], normalize_role(current_user)) as pg_session:
         rows = PostgresRepository.list_deliveries_admin_tx(
             pg_session,
             channel=channel,
@@ -8803,20 +8851,34 @@ def admin_list_security_notifications(
     return {"notifications": central_audit_service.list_notifications()}
 
 
+_cached_ocr_available: Optional[bool] = None
+_health_cache_lock = threading.Lock()
+_health_audit_cache: Dict[str, Any] = {"ts": 0.0, "ok": False}
+
+
 def _evaluate_platform_health() -> Dict[str, Any]:
+    global _cached_ocr_available
     app_db_ok = isinstance(users_db, dict) and isinstance(applications_db, list)
-    try:
-        audit_ok = bool(central_audit_service.verify_integrity().get("valid", False))
-    except Exception:
-        audit_ok = False
+    now_ts = time.time()
+    with _health_cache_lock:
+        if (now_ts - float(_health_audit_cache.get("ts", 0.0))) > 30.0:
+            try:
+                _health_audit_cache["ok"] = bool(central_audit_service.verify_integrity().get("valid", False))
+            except Exception:
+                _health_audit_cache["ok"] = False
+            _health_audit_cache["ts"] = now_ts
+        audit_ok = bool(_health_audit_cache["ok"])
+
+        if _cached_ocr_available is None:
+            try:
+                import pytesseract
+                pytesseract.get_tesseract_version()
+                _cached_ocr_available = True
+            except Exception:
+                _cached_ocr_available = False
+        ocr_available = bool(_cached_ocr_available)
+
     storage_ok = os.path.isdir(APPLICANT_UPLOADS_DIR) and os.access(APPLICANT_UPLOADS_DIR, os.W_OK)
-    ocr_available = False
-    try:
-        import pytesseract
-        pytesseract.get_tesseract_version()
-        ocr_available = True
-    except Exception:
-        ocr_available = False
     reg = getattr(rag_engine, "source_registry", None)
     reg_count = len((reg.data.get("sources") or {})) if reg and isinstance(getattr(reg, "data", None), dict) else 0
     smtp_cfg = all(bool(os.getenv(k, "").strip()) for k in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM_EMAIL"))
