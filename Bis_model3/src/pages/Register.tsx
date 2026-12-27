@@ -185,7 +185,18 @@ export const Register: React.FC = () => {
       const tok = res.registrationToken || '';
       setPending(res);
       setRegToken(tok);
-      if (res.emailVerified && !res.whatsappVerified) {
+      if (res.emailVerified && res.whatsappVerified) {
+        const authRes = await authApi.completeRegistration(res.registrationId, tok);
+        completeVerifiedSession(authRes.user, authRes.token);
+        try {
+          sessionStorage.removeItem(REGISTER_DRAFT_KEY);
+        } catch {
+          // ignore
+        }
+        setStage('completed');
+        setIsLoading(false);
+        window.setTimeout(() => navigate('/dashboard'), 900);
+      } else if (res.emailVerified && !res.whatsappVerified) {
         setStage('whatsapp_otp');
         setIsLoading(false);
         await sendWhatsAppOtp(res.registrationId, tok);
