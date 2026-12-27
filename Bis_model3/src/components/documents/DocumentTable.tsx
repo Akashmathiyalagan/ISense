@@ -57,12 +57,19 @@ export const DocumentTable: React.FC<DocumentTableProps> = ({
                   </div>
                 </td>
                 <td className="px-5 py-4 text-xs font-medium text-slate-700">
-                  <span className="bg-slate-100 px-2.5 py-1 rounded-md text-slate-700 border border-slate-200/60">
-                    {doc.category}
-                  </span>
+                  <div className="flex flex-col items-start gap-1">
+                    <span className="bg-slate-100 px-2.5 py-1 rounded-md text-slate-700 border border-slate-200/60">
+                      {doc.category}
+                    </span>
+                    {doc.detectedType && doc.detectedType !== doc.category && (
+                      <span className="text-[11px] text-slate-500">
+                        Detected: {doc.detectedType}
+                      </span>
+                    )}
+                  </div>
                 </td>
                 <td className="px-5 py-4">
-                  <DocumentStatus status={doc.status} />
+                  <DocumentStatus status={doc.status} validationStatus={doc.validationStatus || doc.intelligence?.decision?.validationStatus} />
                 </td>
                 <td className="px-5 py-4 text-xs text-slate-500 max-w-xs">
                   {doc.verificationNote ? (

@@ -9,7 +9,13 @@ class DocumentMetadata(BaseModel):
     authority: str
     scheme: str
     category: str
+    document_category: str = "regulatory_standard"
     publication_date: Optional[str] = None
+    effective_date: Optional[str] = None
+    amendment_info: Optional[str] = None
+    last_verified_date: Optional[str] = None
+    version: str = "1.0"
+    status: str = "ACTIVE"
     source_url: str
     verification_status: str = "verified_official_record"
     file_path: Optional[str] = None
@@ -27,6 +33,8 @@ class KnowledgeChunk(BaseModel):
     category: str
     authority: str
     verification_status: str = "verified_official_record"
+    status: str = "ACTIVE"
+    version: str = "1.0"
     source_url: str
     publication_date: Optional[str] = None
 

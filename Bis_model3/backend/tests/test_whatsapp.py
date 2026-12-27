@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, patch, MagicMock
 from fastapi.testclient import TestClient
 import httpx
 
+import main as main_module
 from main import app
 from whatsapp_service import (
     WhatsAppConfig,
@@ -41,6 +42,16 @@ from whatsapp_service import (
 @pytest.fixture
 def client():
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolate_whatsapp_questionnaire(tmp_path, monkeypatch):
+    """Give every test an isolated questionnaire store."""
+    isolated = main_module.whatsapp_product_questionnaire.__class__(
+        storage_path=str(tmp_path / "whatsapp_questionnaire_sessions.json")
+    )
+    monkeypatch.setattr(main_module, "whatsapp_product_questionnaire", isolated)
+    yield isolated
 
 
 @pytest.fixture(autouse=True)
@@ -288,8 +299,8 @@ def test_hi_receives_greeting(client):
     assert len(data.get("sources", [])) == 0
 
 
-def test_rc_car_reaches_rag_engine_not_greeting(client):
-    """Requirement 7.2: 'Rc car' must reach the RAG engine and not trigger the generic greeting."""
+def test_rc_car_starts_guided_registration_questionnaire(client):
+    """A bare RC car product name must start guided BIS registration."""
     test_id = f"wamid.{uuid.uuid4().hex}"
     payload = {
         "object": "whatsapp_business_account",
@@ -314,10 +325,10 @@ def test_rc_car_reaches_rag_engine_not_greeting(client):
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "success"
-    # Must NOT be the welcome greeting
-    assert "Welcome to ISense — Your BIS Regulatory Assistant" not in data["response"]
-    # Must ground in Toys standard IS 9873 or provide regulatory guidance
-    assert "9873" in data["response"] or "Toy" in data["response"] or len(data.get("sources", [])) > 0
+    # A bare product name starts guided registration, not a generic greeting.
+    assert data["event"] == "product_questionnaire_step"
+    assert data.get("question")
+    assert data.get("total_questions", 0) > 0
 
 
 def test_led_lamps_reaches_rag_engine_returns_answer(client):

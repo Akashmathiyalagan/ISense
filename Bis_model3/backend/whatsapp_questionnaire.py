@@ -9,6 +9,9 @@ import os
 import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from sqlalchemy.orm.attributes import flag_modified
+from db.database import get_database_url, get_db
+from db.models import WhatsappQuestionnaireSession
 from rag.product_questionnaire import build_questionnaire
 
 
@@ -195,12 +198,32 @@ class WhatsAppProductQuestionnaire:
     CANCEL_WORDS = {"cancel", "stop", "quit", "exit", "nevermind", "never mind"}
 
     def __init__(self, storage_path: str = ""):
+        self._explicit_storage_path = bool(storage_path)
+        self._lock = threading.RLock()
+        self._sessions: Dict[str, Dict[str, Any]] = {}
+        if self._pg_enabled():
+            self.storage_path = storage_path
+            self._load_pg_cache()
+            return
         backend_dir = os.path.dirname(os.path.abspath(__file__))
         self.storage_path = storage_path or os.path.join(backend_dir, "storage", "whatsapp_questionnaire_sessions.json")
         os.makedirs(os.path.dirname(os.path.abspath(self.storage_path)), exist_ok=True)
-        self._lock = threading.RLock()
-        self._sessions: Dict[str, Dict[str, Any]] = {}
         self._load()
+
+    def _pg_enabled(self) -> bool:
+        return bool(get_database_url()) and not self._explicit_storage_path
+
+    def _load_pg_cache(self) -> None:
+        with get_db() as db:
+            rows = db.query(WhatsappQuestionnaireSession).all()
+            now = datetime.now(timezone.utc)
+            for row in rows:
+                if row.expires_at is not None:
+                    exp = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
+                    if now > exp:
+                        continue
+                if isinstance(row.state_json, dict):
+                    self._sessions[row.sender_phone] = dict(row.state_json)
 
     def _load(self) -> None:
         try:
@@ -220,6 +243,21 @@ class WhatsAppProductQuestionnaire:
         os.replace(temp_path, self.storage_path)
 
     def has_session(self, sender_id: str) -> bool:
+        if self._pg_enabled():
+            with get_db() as db:
+                row = (
+                    db.query(WhatsappQuestionnaireSession)
+                    .filter(WhatsappQuestionnaireSession.sender_phone == sender_id)
+                    .first()
+                )
+                if row is None:
+                    return False
+                if row.expires_at is not None:
+                    exp = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
+                    if datetime.now(timezone.utc) > exp:
+                        db.delete(row)
+                        return False
+                return True
         with self._lock:
             return sender_id in self._sessions
 
@@ -260,17 +298,46 @@ class WhatsAppProductQuestionnaire:
             catalogue_candidates=catalogue_candidates,
             scope_evidence=evidence_rows,
         )
+        session_data = {
+            "product_name": name,
+            "category": category,
+            "answers": {},
+            "questions": questions,
+            "catalogue_candidates": catalogue_candidates,
+            "questionnaire_source": "candidate_aware_gemini_or_fallback",
+            "index": 0,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if self._pg_enabled():
+            now_dt = datetime.now(timezone.utc)
+            with get_db() as db:
+                row = (
+                    db.query(WhatsappQuestionnaireSession)
+                    .filter(WhatsappQuestionnaireSession.sender_phone == sender_id)
+                    .first()
+                )
+                if row is None:
+                    db.add(
+                        WhatsappQuestionnaireSession(
+                            sender_phone=sender_id,
+                            user_id=None,
+                            current_step="0",
+                            state_json=session_data,
+                            expires_at=None,
+                            created_at=now_dt,
+                            updated_at=now_dt,
+                        )
+                    )
+                else:
+                    row.current_step = "0"
+                    row.state_json = session_data
+                    row.expires_at = None
+                    row.updated_at = now_dt
+                    flag_modified(row, "state_json")
+            return self._current_question_from_session(session_data, intro=True)
+
         with self._lock:
-            self._sessions[sender_id] = {
-                "product_name": name,
-                "category": category,
-                "answers": {},
-                "questions": questions,
-                "catalogue_candidates": catalogue_candidates,
-                "questionnaire_source": "candidate_aware_gemini_or_fallback",
-                "index": 0,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
+            self._sessions[sender_id] = session_data
             self._save()
             return self._current_question(sender_id, intro=True)
 
@@ -278,6 +345,59 @@ class WhatsAppProductQuestionnaire:
         normalized = " ".join((answer or "").split())
         if not normalized:
             return {"handled": False}
+        if self._pg_enabled():
+            with get_db() as db:
+                row = (
+                    db.query(WhatsappQuestionnaireSession)
+                    .filter(WhatsappQuestionnaireSession.sender_phone == sender_id)
+                    .with_for_update()
+                    .first()
+                )
+                if row is None:
+                    return {"handled": False}
+
+                if normalized.casefold() in self.CANCEL_WORDS:
+                    db.delete(row)
+                    return {
+                        "handled": True,
+                        "cancelled": True,
+                        "message": "Product questions cancelled. You can send a product name whenever you want to try again.",
+                    }
+
+                session = dict(row.state_json or {})
+                session["answers"] = dict(session.get("answers") or {})
+                questions = _questions_for_session(session)
+                index = int(session.get("index", 0))
+                if index >= len(questions):
+                    db.delete(row)
+                    return {"handled": False}
+
+                question = questions[index]
+                session["answers"][question["key"]] = normalized[:160]
+                session["index"] = index + 1
+
+                next_questions = _questions_for_session(session)
+                if session["index"] >= len(next_questions):
+                    db.delete(row)
+                    return {
+                        "handled": True,
+                        "complete": True,
+                        "product_name": session["product_name"],
+                        "category": session["category"],
+                        "answers": session["answers"],
+                        "rag_query": self._to_rag_query(session),
+                        "message": "Thanks. I have the product details. I’ll now check official BIS references and the indexed knowledge base for relevant guidance.",
+                    }
+
+                row.state_json = session
+                flag_modified(row, "state_json")
+                row.current_step = str(session["index"])
+                row.updated_at = datetime.now(timezone.utc)
+                result = self._current_question_from_session(session, intro=False)
+                result["recorded_answer"] = normalized[:160]
+                result["handled"] = True
+                return result
+
         with self._lock:
             session = self._sessions.get(sender_id)
             if not session:
@@ -327,7 +447,10 @@ class WhatsAppProductQuestionnaire:
             return result
 
     def _current_question(self, sender_id: str, intro: bool) -> Dict[str, Any]:
-        session = self._sessions[sender_id]
+        return self._current_question_from_session(self._sessions[sender_id], intro=intro)
+
+    @staticmethod
+    def _current_question_from_session(session: Dict[str, Any], intro: bool) -> Dict[str, Any]:
         questions = _questions_for_session(session)
         idx = int(session["index"])
         q = questions[idx]
@@ -397,6 +520,9 @@ class WhatsAppProductQuestionnaire:
             "Do not assume a candidate applies only because its title is similar."
         )
         return "\n".join(lines)
+
+
+ProductQuestionnaireManager = WhatsAppProductQuestionnaire
 
 
 product_questionnaire = WhatsAppProductQuestionnaire()

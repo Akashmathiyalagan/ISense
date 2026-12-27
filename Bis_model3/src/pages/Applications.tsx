@@ -1,21 +1,26 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Search, Plus, Filter, LayoutGrid, Table, ArrowRight, Shield } from 'lucide-react';
 import { useApplications } from '../hooks/useApplications';
-import { PageHeader } from '../components/layout/PageHeader';
+import { Search, Plus, Filter, LayoutGrid, Table, ArrowRight, Shield, AlertTriangle, RefreshCw } from "lucide-react";
 import { Button } from '../components/common/Button';
 import { Badge } from '../components/common/Badge';
 import { ProgressBar } from '../components/common/ProgressBar';
 import { ApplicationCard } from '../components/dashboard/ApplicationCard';
 import { EmptyState } from '../components/common/EmptyState';
 import { Loading } from '../components/common/Loading';
+import { PageHeader } from '../components/layout/PageHeader';
 import { ApplicationStatusType } from '../types/application';
-
 export const Applications: React.FC = () => {
-  const { applications, isLoading } = useApplications();
   const [filter, setFilter] = useState<'All' | 'Active' | 'Pending' | 'Completed'>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('table');
+
+  const {
+    applications,
+    isLoading,
+    error,
+    refreshApplications,
+  } = useApplications();
 
   if (isLoading) {
     return <Loading message="Loading applications..." />;
@@ -68,7 +73,28 @@ export const Applications: React.FC = () => {
           </Link>
         }
       />
+{error && (
+  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-4">
+    <div className="flex items-start gap-3">
+      <AlertTriangle className="w-5 h-5 text-red-600 mt-0.5 shrink-0" />
+      <div>
+        <p className="text-sm font-semibold text-red-800">
+          Unable to load applications
+        </p>
+        <p className="text-sm text-red-700 mt-1">{error}</p>
+      </div>
+    </div>
 
+    <Button
+      size="sm"
+      variant="outline"
+      onClick={refreshApplications}
+      icon={<RefreshCw className="w-4 h-4" />}
+    >
+      Retry
+    </Button>
+  </div>
+)}
       {/* Filter and Search Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
         {/* Search */}
@@ -129,7 +155,7 @@ export const Applications: React.FC = () => {
       </div>
 
       {/* Content: Table or Grid */}
-      {filteredApps.length === 0 ? (
+      {!error && filteredApps.length === 0 ? (
         <EmptyState
           title="No applications found"
           description="Try adjusting your search query or filter criteria, or register a new product."

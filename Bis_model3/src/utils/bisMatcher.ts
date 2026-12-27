@@ -194,72 +194,65 @@ export const BIS_STANDARDS_CATALOG: DetectedStandard[] = [
 ];
 
 export const detectProductStandard = (productName: string, category: string = ''): DetectedStandard => {
-  const combined = `${productName} ${category}`.toLowerCase();
+  const nameLower = (productName || '').toLowerCase().trim();
 
-  if (combined.includes('solar') || combined.includes('photovoltaic') || combined.includes('grid tie')) {
+  // Never let a default/stale category force an unrelated standard when productName is empty or unrecognized.
+  if (nameLower.includes('solar') || nameLower.includes('photovoltaic') || nameLower.includes('grid tie')) {
     return BIS_STANDARDS_CATALOG[0];
   }
-  if (combined.includes('fan') || combined.includes('bldc')) {
+  if (nameLower.includes('fan') || nameLower.includes('bldc')) {
     return BIS_STANDARDS_CATALOG[1];
   }
-  if (combined.includes('plug') || combined.includes('socket') || combined.includes('smart plug') || combined.includes('smart switch')) {
+  if (nameLower.includes('plug') || nameLower.includes('socket') || nameLower.includes('smart plug') || nameLower.includes('smart switch')) {
     return BIS_STANDARDS_CATALOG[2];
   }
-  if (combined.includes('battery') || combined.includes('power bank') || combined.includes('cell') || combined.includes('lithium')) {
+  if (nameLower.includes('battery') || nameLower.includes('power bank') || nameLower.includes('lithium')) {
     return BIS_STANDARDS_CATALOG[3];
   }
-  if (combined.includes('mobile') || combined.includes('smartphone') || combined.includes('phone') || combined.includes('handset')) {
+  if (nameLower.includes('mobile') || nameLower.includes('smartphone') || nameLower.includes('phone') || nameLower.includes('handset')) {
     return BIS_STANDARDS_CATALOG[4];
   }
-  if (combined.includes('laptop') || combined.includes('notebook') || combined.includes('tablet') || combined.includes('computer') || combined.includes('pc')) {
+  if (nameLower.includes('laptop') || nameLower.includes('notebook') || nameLower.includes('tablet') || nameLower.includes('computer')) {
     return BIS_STANDARDS_CATALOG[5];
   }
-  if (combined.includes('adapter') || combined.includes('charger') || combined.includes('fast charger') || combined.includes('smps') || combined.includes('power supply')) {
+  if (nameLower.includes('adapter') || nameLower.includes('charger') || nameLower.includes('fast charger') || nameLower.includes('smps') || nameLower.includes('power supply')) {
     return BIS_STANDARDS_CATALOG[5];
   }
-  if (combined.includes('tv') || combined.includes('television') || combined.includes('display') || combined.includes('monitor')) {
+  if (nameLower.includes('tv') || nameLower.includes('television') || nameLower.includes('display') || nameLower.includes('monitor')) {
     return BIS_STANDARDS_CATALOG[6];
   }
-  if (combined.includes('water heater') || combined.includes('geyser') || combined.includes('immersion')) {
+  if (nameLower.includes('water heater') || nameLower.includes('geyser') || nameLower.includes('immersion')) {
     return BIS_STANDARDS_CATALOG[7];
   }
-  if (combined.includes('air conditioner') || combined.includes('ac unit') || combined.includes('split ac')) {
+  if (nameLower.includes('air conditioner') || nameLower.includes('ac unit') || nameLower.includes('split ac')) {
     return BIS_STANDARDS_CATALOG[8];
   }
-  if (combined.includes('refrigerator') || combined.includes('fridge') || combined.includes('freezer')) {
+  if (nameLower.includes('refrigerator') || nameLower.includes('fridge') || nameLower.includes('freezer')) {
     return BIS_STANDARDS_CATALOG[9];
   }
-  if (combined.includes('helmet')) {
+  if (nameLower.includes('helmet') || nameLower.includes('headgear')) {
     return BIS_STANDARDS_CATALOG[10];
   }
-  if (combined.includes('toy') || combined.includes('game') || combined.includes('doll')) {
+  if (nameLower.includes('toy') || nameLower.includes('doll')) {
     return BIS_STANDARDS_CATALOG[11];
   }
-  if (combined.includes('led') || combined.includes('bulb') || combined.includes('lamp') || combined.includes('lighting') || combined.includes('light')) {
+  if (nameLower.includes('led') || nameLower.includes('bulb') || nameLower.includes('lamp') || nameLower.includes('lighting')) {
     return BIS_STANDARDS_CATALOG[12];
   }
 
-  // Fallback by category
-  const catLower = category.toLowerCase();
-  if (catLower.includes('solar') || catLower.includes('renewable')) return BIS_STANDARDS_CATALOG[0];
-  if (catLower.includes('smart') || catLower.includes('iot')) return BIS_STANDARDS_CATALOG[2];
-  if (catLower.includes('household')) return BIS_STANDARDS_CATALOG[1];
-  if (catLower.includes('lighting')) return BIS_STANDARDS_CATALOG[12];
-  if (catLower.includes('electronic') || catLower.includes('it')) return BIS_STANDARDS_CATALOG[5];
-
-  // Generic fallback
+  // Unrecognized, misspelled, or ambiguous products (such as "remote car" / "remort car") must NOT
+  // be forced into Solar or IT standards.
   return {
-    standardCode: 'IS 13252 (Part 1) / IS 302',
-    standardTitle: 'General Electronic & Electrical Safety Specification',
-    category: category || 'General Equipment',
-    scheme: 'BIS Scheme of Inspection & Certification',
-    division: 'Bureau of Indian Standards Central Committee',
-    scopeSummary: 'General dielectric insulation, creepage distances, and protection against electrical shock.',
+    standardCode: 'Under Determination',
+    standardTitle: 'Standard applicability requires product clarification and scope verification',
+    category: category || 'Requires classification',
+    scheme: 'Requires verification against official BIS Scheme-I / CRS lists',
+    division: 'Bureau of Indian Standards — Scope Determination Pending',
+    scopeSummary: 'Insufficient product-specific regulatory evidence from the product name alone. Complete Product Assessment or confirm intended use and technical specifications.',
     checklist: [
       'Product Technical Data Sheet',
-      'Accredited Laboratory Safety Test Report',
-      'Factory Quality Assurance Manual',
-      'Manufacturer Incorporation Proof',
+      'Intended Use & Target User Specification',
+      'Manufacturer Incorporation & Factory License',
     ],
   };
 };

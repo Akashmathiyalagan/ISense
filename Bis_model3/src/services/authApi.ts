@@ -1,6 +1,5 @@
 import { apiClient } from './api';
 import { User, AuthResponse, UserRole } from '../types/user';
-import { mockUser } from '../data/mockData';
 
 export interface LoginPayload {
   email: string;
@@ -18,54 +17,187 @@ export interface RegisterPayload {
   organisation?: string;
 }
 
+const getErrorMessage = (err: any, fallback: string): string => {
+  return (
+    err.response?.data?.detail ||
+    err.response?.data?.message ||
+    err.message ||
+    fallback
+  );
+};
+
+export interface RegisterInitiatePayload {
+  fullName: string;
+  companyName: string;
+  email: string;
+  phoneNumber: string;
+  password: string;
+}
+
+export interface PendingRegistrationState {
+  registrationId: string;
+  registrationToken?: string;
+  fullName: string;
+  companyName: string;
+  maskedEmail: string;
+  maskedPhone: string;
+  emailVerified: boolean;
+  whatsappVerified: boolean;
+  registrationStatus: string;
+  expiresAt: number;
+}
+
 export const authApi = {
   login: async (credentials: LoginPayload): Promise<AuthResponse> => {
     try {
-      const response = await apiClient.post<AuthResponse>('/api/auth/login', credentials);
+      const response = await apiClient.post<AuthResponse>(
+        '/api/auth/login',
+        credentials
+      );
       return response.data;
     } catch (err: any) {
-      if (err.response?.data?.detail) {
-        throw new Error(err.response.data.detail);
-      }
-      if (err.code === 'ERR_NETWORK') {
-        // Fallback for purely offline environment
-        const simulatedUser: User = {
-          ...mockUser,
-          email: credentials.email || mockUser.email,
-        };
-        return {
-          user: simulatedUser,
-          token: 'isense_mock_jwt_token_' + Date.now(),
-        };
-      }
-      throw new Error(err.message || 'Authentication failed');
+      throw new Error(getErrorMessage(err, 'Authentication failed'));
     }
   },
 
   register: async (payload: RegisterPayload): Promise<AuthResponse> => {
     try {
-      const response = await apiClient.post<AuthResponse>('/api/auth/register', payload);
+      const response = await apiClient.post<AuthResponse>(
+        '/api/auth/register',
+        payload
+      );
       return response.data;
     } catch (err: any) {
-      if (err.response?.data?.detail) {
-        throw new Error(err.response.data.detail);
-      }
-      if (err.code === 'ERR_NETWORK') {
-        const newUser: User = {
-          id: 'usr-' + Math.floor(1000 + Math.random() * 9000),
-          fullName: payload.fullName,
-          email: payload.email,
-          phone: payload.phone,
-          userType: payload.userType,
-          organisation: payload.organisation || 'Independent Applicant',
-          createdAt: new Date().toISOString(),
-        };
-        return {
-          user: newUser,
-          token: 'isense_mock_jwt_token_' + Date.now(),
-        };
-      }
-      throw new Error(err.message || 'Registration failed');
+      throw new Error(getErrorMessage(err, 'Registration failed'));
+    }
+  },
+
+  initiateRegistration: async (payload: RegisterInitiatePayload): Promise<PendingRegistrationState> => {
+    try {
+      const response = await apiClient.post<PendingRegistrationState>(
+        '/api/auth/register/initiate',
+        payload
+      );
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to initiate registration'));
+    }
+  },
+
+  updatePendingContact: async (payload: {
+    registrationId: string;
+    registrationToken: string;
+    email?: string;
+    phoneNumber?: string;
+  }): Promise<PendingRegistrationState> => {
+    try {
+      const response = await apiClient.post<PendingRegistrationState>(
+        '/api/auth/register/update-contact',
+        payload
+      );
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to update contact details'));
+    }
+  },
+
+  requestEmailOtp: async (registrationId: string, registrationToken: string): Promise<{ maskedEmail: string; cooldownSeconds: number; message: string }> => {
+    try {
+      const response = await apiClient.post('/api/auth/register/email/request-otp', {
+        registrationId,
+        registrationToken,
+      });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to send email verification code'));
+    }
+  },
+
+  verifyEmailOtp: async (registrationId: string, registrationToken: string, otp: string): Promise<PendingRegistrationState> => {
+    try {
+      const response = await apiClient.post<PendingRegistrationState>('/api/auth/register/email/verify', {
+        registrationId,
+        registrationToken,
+        otp,
+      });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Email verification failed'));
+    }
+  },
+
+  requestWhatsAppOtp: async (registrationId: string, registrationToken: string): Promise<{ maskedPhone: string; cooldownSeconds: number; message: string }> => {
+    try {
+      const response = await apiClient.post('/api/auth/register/whatsapp/request-otp', {
+        registrationId,
+        registrationToken,
+      });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to send WhatsApp verification code'));
+    }
+  },
+
+  verifyWhatsAppOtp: async (registrationId: string, registrationToken: string, otp: string): Promise<PendingRegistrationState> => {
+    try {
+      const response = await apiClient.post<PendingRegistrationState>('/api/auth/register/whatsapp/verify', {
+        registrationId,
+        registrationToken,
+        otp,
+      });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'WhatsApp verification failed'));
+    }
+  },
+
+  completeRegistration: async (registrationId: string, registrationToken: string): Promise<AuthResponse> => {
+    try {
+      const response = await apiClient.post<AuthResponse>('/api/auth/register/complete', {
+        registrationId,
+        registrationToken,
+      });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to complete account activation'));
+    }
+  },
+
+  deleteAccount: async (password: string, confirmation: string): Promise<{ status: string; message: string }> => {
+    try {
+      const response = await apiClient.delete<{ status: string; message: string }>('/api/auth/account', {
+        data: { password, confirmation },
+      });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to delete account. Please check your password and try again.'));
+    }
+  },
+
+  forgotPassword: async (email: string): Promise<{ message: string }> => {
+    try {
+      const response = await apiClient.post<{ message: string }>(
+        '/api/auth/forgot-password',
+        { email }
+      );
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to request password reset'));
+    }
+  },
+
+  resetPassword: async (
+    token: string,
+    newPassword: string
+  ): Promise<{ message: string }> => {
+    try {
+      const response = await apiClient.post<{ message: string }>(
+        '/api/auth/reset-password',
+        { token, newPassword }
+      );
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to reset password'));
     }
   },
 
@@ -73,16 +205,22 @@ export const authApi = {
     try {
       const response = await apiClient.get<User>('/api/auth/me');
       return response.data;
-    } catch {
-      const stored = localStorage.getItem('isense_user');
-      if (stored) {
-        try {
-          return JSON.parse(stored);
-        } catch {
-          return mockUser;
-        }
+    } catch (err: any) {
+      if (err.response?.status === 401) {
+        return null;
       }
-      return mockUser;
+
+      throw new Error(
+        getErrorMessage(err, 'Unable to validate authentication session')
+      );
+    }
+  },
+
+  logout: async (): Promise<void> => {
+    try {
+      await apiClient.post('/api/auth/logout');
+    } catch (err: any) {
+      console.error('Server logout failed:', getErrorMessage(err, 'Unknown error'));
     }
   },
 };

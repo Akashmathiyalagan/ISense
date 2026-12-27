@@ -5,15 +5,33 @@ export type ApplicationStatusType =
   | 'Completed' 
   | 'Draft';
 
+export type RequirementDocumentStatus =
+  | 'NOT UPLOADED'
+  | 'UPLOADED'
+  | 'UNDER REVIEW'
+  | 'VERIFIED'
+  | 'REJECTED';
+
 export interface ApplicationRequirement {
   id: string;
   applicationId: string;
   title: string;
   description: string;
   status: 'completed' | 'pending' | 'in_progress';
+  documentStatus?: RequirementDocumentStatus;
+  verificationStatus?: string;
+  documentId?: string | null;
+  fileName?: string | null;
+  uploadedAt?: string | null;
+  verificationNote?: string | null;
   source: string;
   actionLabel?: string;
   sectionRef?: string;
+  isOutdated?: boolean;
+  outdatedReason?: string;
+  generatedAtVersion?: number;
+  supersededByVersion?: number;
+  rationale?: string;
 }
 
 export interface ApplicationTimelineStep {
@@ -64,8 +82,44 @@ export interface Application {
   completedDocuments: number;
   createdAt: string;
   updatedAt: string;
+  version?: number;
+  aiResearchStatus?: 'not_run' | 'current' | 'outdated';
+  requirementsStatus?: 'current' | 'refresh_required';
   requirementsCount: {
     total: number;
     completed: number;
   };
+}
+
+export interface ApplicationRevision {
+  id: string;
+  applicationId: string;
+  version: number;
+  userId: string;
+  actorName: string;
+  timestamp: string;
+  changedFields: string[];
+  changes: Record<string, { previous: string; new: string }>;
+  changeReason?: string | null;
+  impacts?: {
+    aiResearchInvalidated: boolean;
+    requirementsInvalidated: boolean;
+    documentsFlaggedForReReview: number;
+  };
+}
+
+export interface ApplicationResearchRecord {
+  id: string;
+  applicationId: string;
+  applicationVersion: number;
+  createdAt: string;
+  isOutdated: boolean;
+  productName?: string;
+  standardCode?: string;
+  content: string;
+  sources: Array<{ title?: string; documentRef?: string; sourceUrl?: string; clause?: string }>;
+  confidence: number;
+  insufficientEvidence: boolean;
+  warnings: string[];
+  classification: string;
 }

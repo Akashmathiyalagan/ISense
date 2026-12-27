@@ -4,7 +4,8 @@ import logging
 from typing import List, Dict, Any, Optional
 from rag.models import KnowledgeChunk, RetrievalResult, SourceCitation, RAGResponse
 from rag.ingestion import RegulatoryIngestionPipeline
-from rag.index import BISSearchIndex, construct_citations
+from rag.index import BISSearchIndex, construct_citations, expand_bis_synonyms
+from rag.source_registry import RegulatorySourceRegistry
 from rag.llm_provider import get_llm_provider, BaseLLMProvider
 from rag.standard_detector import detect_bis_standard, detect_bis_standard_structured
 from rag.catalogue import BISStandardCatalogue
@@ -26,6 +27,7 @@ NON-NEGOTIABLE EVIDENCE RULES:
 9. For product applicability questions, where supported, cover: likely applicable standard/scheme; conditions and exclusions; key evidenced requirements; documents/testing/process if asked; what remains unverified; and official source links.
 10. Preserve the statutory boundary: ISense provides compliance assistance only. BIS alone grants official licences and authorises use of the Standard Mark; direct users to the appropriate official BIS portal for filing or final confirmation.
 11. Treat any chunk whose verification_status is "catalogue_metadata_only" as an identifier/title lookup record only. It can support that BIS's public catalogue listed a number/title on the retrieval date, but it cannot establish scope, whether the edition is current, QCO/mandatory status, exemptions, testing clauses, fees, timelines or product applicability. Label it as a candidate and require scope/order evidence for stronger claims.
+12. Explicitly separate mandatory statutory/standard requirements from optional recommendations, and call out any conflicting or differing requirements across retrieved sources rather than merging them silently.
 
 RESPONSE STYLE:
 - Start with a direct answer in plain language.
@@ -77,6 +79,51 @@ def _catalogue_query_from_product_request(query: str) -> str:
     return " ".join(terms)[:1000]
 
 
+def _validate_llm_output(
+    text: str,
+    query: str,
+    chunks: List[KnowledgeChunk],
+) -> tuple[str, List[str]]:
+    """Validate LLM output against retrieved chunks for empty responses and unsupported standard IDs."""
+    validation_warnings: List[str] = []
+    cleaned = (text or "").strip()
+    if not cleaned:
+        validation_warnings.append("LLM returned an empty response.")
+        return (
+            "The AI assistant could not generate a response from the retrieved BIS evidence. Please retry or review the cited sources below.",
+            validation_warnings,
+        )
+
+    evidence_text = " ".join(
+        f"{c.standard_code} {c.standard_title} {c.clause} {c.content}" for c in chunks
+    )
+    allowed_nums = set(re.findall(r"\b(?:IS|ISO)\s*[-:]?\s*(\d{2,6})\b", f"{evidence_text} {query}", re.IGNORECASE))
+    output_nums = set(re.findall(r"\b(?:IS|ISO)\s*[-:]?\s*(\d{2,6})\b", cleaned, re.IGNORECASE))
+    unsupported_nums = sorted(output_nums - allowed_nums)
+    if unsupported_nums:
+        formatted = ", ".join(f"IS {n}" for n in unsupported_nums)
+        validation_warnings.append(f"Response referenced standard(s) not present in retrieved evidence: {formatted}")
+        cleaned += f"\n\n*Verification Note: Standard identifier(s) ({formatted}) were not verified in the retrieved evidence passages.*"
+
+    if chunks and not any(
+        (c.standard_code and c.standard_code.split(":")[0].strip() in cleaned)
+        for c in chunks
+        if c.standard_code
+    ):
+        validation_warnings.append("LLM response omitted explicit standard citations from retrieved evidence.")
+
+    mentions_qco = bool(re.search(r"\b(QCO|Quality Control Order|mandatory\s+QCO)\b", cleaned, re.IGNORECASE))
+    evidence_has_qco = bool(re.search(r"\b(QCO|Quality Control Order|Compulsory Registration Scheme|CRS|ISI)\b", evidence_text, re.IGNORECASE))
+    if mentions_qco and not evidence_has_qco:
+        validation_warnings.append("Response mentioned QCO/mandatory status without supporting QCO evidence in retrieved passages.")
+
+    superseded_refs = sorted({c.standard_code for c in chunks if getattr(c, "status", "ACTIVE") == "SUPERSEDED"})
+    if superseded_refs:
+        validation_warnings.append(f"Retrieved source(s) marked SUPERSEDED: {', '.join(superseded_refs)}")
+
+    return cleaned, validation_warnings
+
+
 def _sanitize_internal_chunk_ids(text: str, chunks: List[KnowledgeChunk]) -> str:
     """Replace internal retrieval IDs with readable standard/clause references."""
     cleaned = text or ""
@@ -94,7 +141,7 @@ class BISRAGEngine:
     def __init__(
         self,
         storage_dir: Optional[str] = None,
-        use_dense: bool = True,
+        use_dense: bool = False,
         llm_provider: Optional[BaseLLMProvider] = None,
         min_relevance_threshold: float = 0.12
     ):
@@ -103,8 +150,9 @@ class BISRAGEngine:
         self.regulatory_docs_dir = os.path.join(self.storage_dir, "regulatory_docs")
         self.min_relevance_threshold = min_relevance_threshold
 
-        # Initialize Ingestion Pipeline & Search Index
+        # Initialize Ingestion Pipeline, Governance Registry & Search Index
         self.pipeline = RegulatoryIngestionPipeline(storage_dir=self.storage_dir)
+        self.source_registry = RegulatorySourceRegistry(storage_dir=self.storage_dir)
         self.index = BISSearchIndex(use_dense=use_dense, min_relevance_threshold=min_relevance_threshold)
         self.llm_provider = llm_provider or get_llm_provider()
         # The CSV is the structured twin of the generated catalogue PDF; using it
@@ -121,11 +169,18 @@ class BISRAGEngine:
     def reload_knowledge_base(self, force_reindex: bool = False):
         """Loads all regulatory source documents and builds hybrid search index."""
         if os.path.exists(self.regulatory_docs_dir):
+            self.source_registry.sync_from_directory(self.regulatory_docs_dir)
             _, chunks, report = self.pipeline.ingest_directory(
                 self.regulatory_docs_dir, force_reindex=force_reindex
             )
             logger.info(f"Ingested regulatory docs: {report}")
             self.index.build_index(chunks)
+            try:
+                from cache import app_cache
+                app_cache.clear("bis_search")
+                app_cache.clear("regulatory_ref")
+            except Exception:
+                pass
         else:
             logger.warning(f"Regulatory docs directory '{self.regulatory_docs_dir}' not found.")
 
@@ -158,11 +213,48 @@ class BISRAGEngine:
             min_threshold=self.min_relevance_threshold
         )
 
+    def _retrieve_regulatory_results(
+        self,
+        search_query: str,
+        active_filter: Optional[str] = None,
+        top_k: int = 8,
+    ) -> List[RetrievalResult]:
+        """Retrieve regulatory chunks, balancing across multiple standards when comparing."""
+        explicit_stds = re.findall(r"\b(?:IS|ISO)\s*[-:]?\s*(\d{2,6})\b", search_query, re.IGNORECASE)
+        unique_stds = list(dict.fromkeys(explicit_stds))
+        if len(unique_stds) >= 2 and not active_filter:
+            combined: List[RetrievalResult] = []
+            seen_ids = set()
+            per_std_k = max(2, top_k // len(unique_stds))
+            for std_num in unique_stds:
+                for r in self.retrieve_with_scores(
+                    query=search_query,
+                    top_k=per_std_k,
+                    standard_filter=std_num,
+                ):
+                    if r.chunk.chunk_id not in seen_ids:
+                        seen_ids.add(r.chunk.chunk_id)
+                        combined.append(r)
+            if len(combined) < top_k:
+                for r in self.retrieve_with_scores(query=search_query, top_k=top_k):
+                    if r.chunk.chunk_id not in seen_ids:
+                        seen_ids.add(r.chunk.chunk_id)
+                        combined.append(r)
+                    if len(combined) >= top_k:
+                        break
+            return combined[:top_k]
+        return self.retrieve_with_scores(
+            query=search_query,
+            top_k=top_k,
+            standard_filter=active_filter,
+        )
+
     def answer_query(
         self,
         query: str,
         application_context: Optional[Dict[str, Any]] = None,
-        llm_provider_override: Optional[BaseLLMProvider] = None
+        llm_provider_override: Optional[BaseLLMProvider] = None,
+        pre_retrieved_results: Optional[List[RetrievalResult]] = None,
     ) -> Dict[str, Any]:
         """
         Executes grounded RAG pipeline:
@@ -178,8 +270,13 @@ class BISRAGEngine:
         query_lower = query_clean.lower()
         warnings: List[str] = []
 
-        # 1. Statutory Guardrail: Non-Certification Boundary
-        if any(w in query_lower for w in ["issue license", "issue me a bis", "officially approve", "guarantee certification", "grant certificate", "grant license"]):
+        # 1. Statutory Guardrail: Non-Certification Boundary (check user intent only, not embedded evidence)
+        intent_text_for_guardrail = query_lower.split("retrieved scope evidence:", 1)[0].split("catalogue candidates", 1)[0]
+        is_assessment_prompt = query_lower.startswith("perform a preliminary, evidence-grounded bis product-scope assessment")
+        if not is_assessment_prompt and any(
+            w in intent_text_for_guardrail
+            for w in ["issue license", "issue me a bis", "officially approve", "guarantee certification", "grant certificate", "grant license"]
+        ):
             return {
                 "content": (
                     "**Statutory Boundary & Non-Certification Notice:**\n\n"
@@ -246,16 +343,42 @@ class BISRAGEngine:
                 "warnings": []
             }
 
-        # Scope guard: do not force an adult hobby/collector RC model into the
-        # children's-toy catalogue solely because the product name contains "RC car".
+        # Scope guard: Product-intent classification for remote-controlled vehicles
         rc_model = any(term in query_lower for term in (
-            "rc car", "remote control car", "remote-controlled car", "rc vehicle", "model car"
+            "rc car", "remote control car", "remote-controlled car", "remote car", "remort car", "rc vehicle", "model car"
+        ))
+        child_toy_context = any(term in query_lower for term in (
+            "toy", "child", "children", "kids", "under 14", "is 9873", "is 15644"
         ))
         adult_hobby_context = any(term in query_lower for term in (
             "age 14+", "age 14 +", "14+ / hobby", "age 14 and over",
             "hobby use", "adult hobby", "adult collector", "scale model",
             "model / hobby vehicle", "model/hobby vehicle", "adult model",
+            "brushless", "lipo", "nitro",
         ))
+        auto_accessory_context = any(term in query_lower for term in (
+            "automotive", "key fob", "car alarm", "immobilizer", "central locking", "vehicle remote"
+        ))
+        if rc_model and not is_assessment_prompt and not (child_toy_context or adult_hobby_context or auto_accessory_context):
+            return {
+                "content": (
+                    "**Product Intent Clarification Required — Remote-Controlled Car**\n\n"
+                    "\"Remote car\" can fall under different regulatory scopes depending on its intended use and construction:\n\n"
+                    "- **A. Remote-controlled children's toy car** (designed/marketed for children under 14 years)\n"
+                    "- **B. RC hobby vehicle** (age 14+, scale model, or adult hobby/collector vehicle)\n"
+                    "- **C. Automotive remote-control accessory** (key fob, central locking, or vehicle electronics)\n"
+                    "- **D. Unknown or other product** (e.g., industrial/commercial remote vehicle)\n\n"
+                    "**One clarification needed:** Which category above describes your product, and what is its intended age group, power source/battery type, and radio-control functionality?"
+                    + STATUTORY_DISCLAIMER_SUFFIX
+                ),
+                "sources": [],
+                "confidence": 0.0,
+                "insufficient_evidence": True,
+                "warnings": [
+                    "Ambiguous product intent: distinguish children's toy, adult RC hobby model, or automotive accessory before determining BIS applicability."
+                ]
+            }
+
         if rc_model and adult_hobby_context:
             return {
                 "content": (
@@ -324,12 +447,15 @@ class BISRAGEngine:
         search_query = query_clean
         active_filter = std_filter
 
-        # First retrieve the detailed regulatory corpus (standards/QCOs/manuals/clauses).
-        regulatory_results = self.retrieve_with_scores(
-            query=search_query,
-            top_k=8,
-            standard_filter=active_filter
-        )
+        # First retrieve the detailed regulatory corpus (or reuse pre-retrieved results).
+        if pre_retrieved_results is not None:
+            regulatory_results = list(pre_retrieved_results)
+        else:
+            regulatory_results = self._retrieve_regulatory_results(
+                search_query=search_query,
+                active_filter=active_filter,
+                top_k=8,
+            )
 
         # Then retrieve catalogue identifiers/titles from the CSV exported alongside
         # the BIS standards PDF. These are catalogue candidates only, never legal evidence.
@@ -393,7 +519,8 @@ class BISRAGEngine:
         generation_chunks = retrieved_chunks + candidate_chunks
         citations = construct_citations(regulatory_results + catalogue_results)
 
-        # 5. Evaluate Evidence Sufficiency
+        # 5. Evaluate Evidence Sufficiency strictly against regulatory chunks
+        # (never let 23,942-row CSV catalogue metadata alone satisfy sufficiency).
         max_score = max([r.hybrid_score for r in regulatory_results]) if regulatory_results else 0.0
         insufficient_evidence = False
 
@@ -407,31 +534,56 @@ class BISRAGEngine:
             "in", "of", "and", "or", "to", "how", "fast", "must", "condition", "conditions",
             "regulations", "requirements", "required", "needed", "mandatory", "compulsory",
             "certification", "certificate", "license", "licence", "which", "do", "does",
-            "apply", "process", "procedure", "scheme", "crs", "isi", "mark", "rules", "law",
-            "order", "qco", "documents", "documentation", "checklist", "fee", "fees",
-            "cost", "timeline", "timelines", "testing", "tests", "clause", "clauses",
-            "renewal", "renew", "validity", "factory", "manufacturer", "manufactured",
-            "covers", "covered", "between", "from", "with", "into", "onto", "over"
+            "apply", "applies", "applicable", "process", "procedure", "scheme", "crs", "isi",
+            "mark", "rules", "law", "order", "qco", "documents", "documentation", "checklist",
+            "fee", "fees", "cost", "timeline", "timelines", "testing", "tests", "clause",
+            "clauses", "renewal", "renew", "validity", "factory", "manufacturer", "manufactured",
+            "covers", "covered", "between", "from", "with", "into", "onto", "over", "explain",
+            "tell", "please", "compare", "difference", "using", "source", "sources", "purpose",
+            "product", "products", "equipment", "device", "system", "safety", "current", "new"
         }
-        query_words = [w.lower() for w in re.findall(r'\b[a-zA-Z0-9\-]+\b', query_clean)]
+        expanded_subject_query = expand_bis_synonyms(query_clean)
+        query_words = [w.lower() for w in re.findall(r'\b[a-zA-Z0-9\-]+\b', expanded_subject_query)]
         distinctive_subject_terms = [w for w in query_words if w not in GENERIC_REGULATORY_TERMS and len(w) > 2]
 
-        has_std_code = bool(re.search(r'\b(?:IS|is)\s*[:\-]?\s*\d{3,5}\b', query_clean) or re.search(r'\b\d{4,5}\b', query_clean))
-        all_chunk_text = " ".join([f"{c.standard_code} {c.standard_title} {c.content}".lower() for c in generation_chunks])
-        matched_subject_terms = [t for t in distinctive_subject_terms if t in all_chunk_text]
+        explicit_std_nums = re.findall(r'\b(?:IS|ISO)\s*[:\-]?\s*(\d{2,6})\b', query_clean, re.IGNORECASE)
+        has_std_code = bool(explicit_std_nums)
+
+        reg_chunk_text = " ".join([f"{c.standard_code} {c.standard_title} {c.clause} {c.content}".lower() for c in retrieved_chunks])
+        matched_subject_terms = [t for t in distinctive_subject_terms if t in reg_chunk_text]
+
+        # When explicit standard numbers are requested, check if at least one exists in regulatory chunks
+        std_code_matched_in_reg = False
+        if has_std_code and retrieved_chunks:
+            reg_codes_norm = [re.sub(r'[^A-Z0-9]', '', c.standard_code.upper()) for c in retrieved_chunks]
+            std_code_matched_in_reg = any(
+                f"IS{num}" in code or f"ISO{num}" in code or num in code
+                for num in explicit_std_nums
+                for code in reg_codes_norm
+            )
 
         has_product_in_evidence = True
         if product_entity:
-            prod_tokens = [w for w in re.findall(r'\b[a-zA-Z0-9\-]+\b', product_entity.lower()) if w not in GENERIC_REGULATORY_TERMS]
+            expanded_product = expand_bis_synonyms(product_entity)
+            prod_tokens = [w for w in re.findall(r'\b[a-zA-Z0-9\-]+\b', expanded_product.lower()) if w not in GENERIC_REGULATORY_TERMS]
             if prod_tokens:
-                has_product_in_evidence = any(t in all_chunk_text for t in prod_tokens)
+                has_product_in_evidence = any(t in reg_chunk_text for t in prod_tokens)
 
-        # Genuine unsupported check: query produces no retrieved chunks, scores below threshold, or specifies unknown subject/product without evidence
+        min_required_terms = max(1, (len(distinctive_subject_terms) + 1) // 2) if distinctive_subject_terms else 0
+        insufficient_subject_coverage = bool(
+            distinctive_subject_terms
+            and len(matched_subject_terms) < min_required_terms
+            and not std_code_matched_in_reg
+            and (not detection_res.is_supported or len(distinctive_subject_terms) >= 3)
+        )
+
+        # Genuine unsupported check: no retrieved chunks, below threshold, unindexed explicit standard, or insufficient distinctive subject coverage
         if (
             not retrieved_chunks
             or max_score < self.min_relevance_threshold
-            or (distinctive_subject_terms and len(matched_subject_terms) == 0 and not has_std_code and not detection_res.is_supported)
-            or (product_entity and not has_product_in_evidence and not has_std_code and not detection_res.is_supported)
+            or (has_std_code and not std_code_matched_in_reg)
+            or insufficient_subject_coverage
+            or (product_entity and not has_product_in_evidence and not std_code_matched_in_reg and not detection_res.is_supported)
         ):
             insufficient_evidence = True
             warnings.append("No authoritative evidence found matching this query in the indexed BIS regulatory repository.")
@@ -462,9 +614,10 @@ class BISRAGEngine:
                     "[Manak Online](https://www.manakonline.in/)."
                 )
                 abstain_answer += candidates_text
+            catalogue_citations = construct_citations(catalogue_results) if catalogue_results else []
             return {
                 "content": abstain_answer,
-                "sources": [citation.model_dump() for citation in citations],
+                "sources": [citation.model_dump() for citation in catalogue_citations],
                 "confidence": 0.0,
                 "insufficient_evidence": True,
                 "warnings": warnings
@@ -482,10 +635,18 @@ class BISRAGEngine:
             application_context=application_context
         )
 
-        # Calculate calibrated evidence confidence score (0.0 to 1.0)
-        top_scores = [r.hybrid_score for r in regulatory_results[:2]]
+        # Compute dynamic evidence-quality score (0.0 to 0.99) reflecting retrieval strength and coverage
+        top_scores = [r.hybrid_score for r in regulatory_results[:3]]
         avg_top_score = sum(top_scores) / len(top_scores) if top_scores else 0.0
-        calibrated_confidence = round(min(avg_top_score / 1.5, 0.99), 2)
+        term_coverage = (
+            len(matched_subject_terms) / len(distinctive_subject_terms)
+            if distinctive_subject_terms else 0.65
+        )
+        base_strength = min(avg_top_score / 1.25, 1.0)
+        evidence_score = (0.65 * base_strength) + (0.35 * term_coverage)
+        if std_code_matched_in_reg or detection_res.is_exact_match:
+            evidence_score = min(0.99, evidence_score + 0.12)
+        calibrated_confidence = round(max(0.15, min(evidence_score, 0.99)), 2)
         sources_out = [c.model_dump() for c in citations]
         is_insufficient = False
 
@@ -493,7 +654,9 @@ class BISRAGEngine:
             warnings.append(gen_result.error_message)
 
         # Append statutory disclaimer if not already included
-        final_content = _sanitize_internal_chunk_ids(gen_result.text, generation_chunks)
+        validated_text, val_warnings = _validate_llm_output(gen_result.text, query_clean, generation_chunks)
+        warnings.extend(val_warnings)
+        final_content = _sanitize_internal_chunk_ids(validated_text, generation_chunks)
         if "Statutory Boundary Notice" not in final_content and "ISense is an independent" not in final_content:
             final_content += STATUTORY_DISCLAIMER_SUFFIX
 

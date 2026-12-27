@@ -1,5 +1,6 @@
+
 import React, { useState, useEffect } from 'react';
-import { CheckSquare, ArrowRight, Upload, Filter } from 'lucide-react';
+import { CheckSquare, AlertCircle, RefreshCw } from 'lucide-react';
 import { applicationApi } from '../services/applicationApi';
 import { documentApi } from '../services/documentApi';
 import { Application, ApplicationRequirement } from '../types/application';
@@ -12,43 +13,178 @@ import { Button } from '../components/common/Button';
 import { Modal } from '../components/common/Modal';
 import { DocumentUpload } from '../components/documents/DocumentUpload';
 import { Link } from 'react-router-dom';
+import { handleApiError } from '../services/api';
 
 export const Requirements: React.FC = () => {
   const [applications, setApplications] = useState<Application[]>([]);
-  const [selectedAppId, setSelectedAppId] = useState<string>('');
+  const [selectedAppId, setSelectedAppId] = useState('');
   const [requirements, setRequirements] = useState<ApplicationRequirement[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [uploadModalReq, setUploadModalReq] = useState<ApplicationRequirement | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [uploadModalReq, setUploadModalReq] =
+    useState<ApplicationRequirement | null>(null);
 
   const loadData = async (appId = selectedAppId) => {
-    const apps = await applicationApi.getApplications();
-    setApplications(apps);
-    if (apps.length === 0) {
-      setRequirements([]);
-      setIsLoading(false);
-      return;
-    }
-    const currentId = apps.some(a => a.id === appId) ? appId : apps[0].id;
-    if (currentId !== selectedAppId) {
+    setIsLoading(true);
+    setError(null);
+
+    try {
+      const apps = await applicationApi.getApplications();
+      setApplications(apps);
+
+      if (apps.length === 0) {
+        setRequirements([]);
+        setSelectedAppId('');
+        return;
+      }
+
+      const currentId = apps.some((app) => app.id === appId)
+        ? appId
+        : apps[0].id;
+
       setSelectedAppId(currentId);
+
+      const reqs = await applicationApi.getRequirements(currentId);
+      setRequirements(reqs);
+    } catch (err) {
+      setError(handleApiError(err));
+    } finally {
+      setIsLoading(false);
     }
-    const reqs = await applicationApi.getRequirements(currentId);
-    setRequirements(reqs);
-    setIsLoading(false);
   };
 
   useEffect(() => {
-    setIsLoading(true);
-    loadData(selectedAppId);
+    let active = true;
+
+    const fetchData = async () => {
+      setIsLoading(true);
+      setError(null);
+
+      try {
+        const apps = await applicationApi.getApplications();
+        if (!active) return;
+
+        setApplications(apps);
+
+        if (apps.length === 0) {
+          setRequirements([]);
+          setSelectedAppId('');
+          return;
+        }
+
+        const currentId = apps.some((app) => app.id === selectedAppId)
+          ? selectedAppId
+          : apps[0].id;
+
+        setSelectedAppId(currentId);
+
+        const reqs = await applicationApi.getRequirements(currentId);
+        if (active) {
+          setRequirements(reqs);
+        }
+      } catch (err) {
+        if (active) {
+          setError(handleApiError(err));
+        }
+      } finally {
+        if (active) {
+          setIsLoading(false);
+        }
+      }
+    };
+
+    void fetchData();
+
+    return () => {
+      active = false;
+    };
   }, [selectedAppId]);
 
-  const selectedApp = applications.find(a => a.id === selectedAppId) || applications[0];
-  const completedCount = requirements.filter(r => r.status === 'completed').length;
+  const selectedApp =
+    applications.find((app) => app.id === selectedAppId) || applications[0];
+
+  const completedCount = requirements.filter(
+    (requirement) =>
+      requirement.documentStatus === 'VERIFIED' ||
+      (requirement.status === 'completed' && Boolean(requirement.fileName))
+  ).length;
+
   const totalCount = requirements.length;
-  const percent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+  const percent =
+    totalCount > 0
+      ? Math.round((completedCount / totalCount) * 100)
+      : 0;
+
+  const handleRequirementUpload = async (file: File, category: string) => {
+    if (!uploadModalReq || !selectedAppId) {
+      throw new Error('Select an application before uploading a document.');
+    }
+
+    await documentApi.uploadDocument(
+      selectedAppId,
+      file,
+      category || uploadModalReq.title,
+      uploadModalReq.id
+    );
+
+    // Upload success sets UPLOADED (never automatically VERIFIED).
+    setUploadModalReq(null);
+
+    try {
+      const updatedRequirements =
+        await applicationApi.getRequirements(selectedAppId);
+
+      setRequirements(updatedRequirements);
+      setError(null);
+    } catch (err) {
+      setError(
+        `Document uploaded successfully, but the checklist could not be refreshed: ${handleApiError(err)}`
+      );
+    }
+  };
+
+  const handleRequirementDelete = async (req: ApplicationRequirement) => {
+    if (!req.documentId || !selectedAppId) return;
+    try {
+      await documentApi.deleteDocument(req.documentId);
+      const updatedRequirements = await applicationApi.getRequirements(selectedAppId);
+      setRequirements(updatedRequirements);
+      setError(null);
+    } catch (err) {
+      setError(handleApiError(err));
+    }
+  };
 
   if (isLoading && applications.length === 0) {
     return <Loading message="Loading requirements..." />;
+  }
+
+  if (error && applications.length === 0) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          title="Requirements & Checklist"
+          description="Review standard-specific compliance requirements."
+        />
+
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-5">
+          <div className="flex items-center gap-2 text-rose-700 font-semibold">
+            <AlertCircle className="w-5 h-5" />
+            Unable to load requirements
+          </div>
+          <p className="text-sm text-rose-700 mt-2">{error}</p>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => void loadData('')}
+            className="mt-4"
+          >
+            <RefreshCw className="w-4 h-4 mr-2" />
+            Retry
+          </Button>
+        </div>
+      </div>
+    );
   }
 
   if (!isLoading && applications.length === 0) {
@@ -73,27 +209,32 @@ export const Requirements: React.FC = () => {
     );
   }
 
-  const handleRequirementUpload = async (file: File, category: string) => {
-    if (!uploadModalReq) return;
-    try {
-      await documentApi.uploadDocument(selectedAppId, file, category);
-    } catch {
-      // Continue locally
-    }
-    setRequirements(prev =>
-      prev.map(r => r.id === uploadModalReq.id ? { ...r, status: 'completed' } : r)
-    );
-    setUploadModalReq(null);
-  };
-
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Requirements &amp; Checklist"
+        title="Requirements & Checklist"
         description="Review standard-specific compliance requirements extracted from the configured BIS knowledge base."
       />
 
-      {/* Application Selector Banner */}
+      {error && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+          <div className="flex items-center gap-2 text-rose-700 font-semibold">
+            <AlertCircle className="w-5 h-5" />
+            Unable to refresh requirements
+          </div>
+          <p className="text-sm text-rose-700 mt-2">{error}</p>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => void loadData(selectedAppId)}
+            className="mt-3"
+          >
+            <RefreshCw className="w-4 h-4 mr-2" />
+            Retry
+          </Button>
+        </div>
+      )}
+
       <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">
@@ -103,6 +244,7 @@ export const Requirements: React.FC = () => {
             <select
               value={selectedAppId}
               onChange={(e) => setSelectedAppId(e.target.value)}
+              disabled={isLoading}
               className="font-bold text-slate-900 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
             >
               {applications.map((app) => (
@@ -125,13 +267,16 @@ export const Requirements: React.FC = () => {
         </div>
       </div>
 
-      {/* Main Checklist */}
-      <RequirementChecklist
-        requirements={requirements}
-        onActionClick={(req) => setUploadModalReq(req)}
-      />
+      {isLoading ? (
+        <Loading message="Loading application requirements..." />
+      ) : (
+        <RequirementChecklist
+          requirements={requirements}
+          onActionClick={(req) => setUploadModalReq(req)}
+          onDeleteClick={(req) => void handleRequirementDelete(req)}
+        />
+      )}
 
-      {/* Modal for Action / Upload */}
       {uploadModalReq && (
         <Modal
           isOpen={!!uploadModalReq}
@@ -141,7 +286,7 @@ export const Requirements: React.FC = () => {
         >
           <DocumentUpload
             applicationId={selectedAppId}
-            initialCategory="Test Report"
+            initialCategory={uploadModalReq.title}
             onUploadSuccess={handleRequirementUpload}
             onCancel={() => setUploadModalReq(null)}
           />
@@ -150,3 +295,4 @@ export const Requirements: React.FC = () => {
     </div>
   );
 };
+

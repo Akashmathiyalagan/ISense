@@ -42,18 +42,11 @@ export const FloatingAIChat: React.FC = () => {
       ) : (
         <button
           onClick={() => setIsOpen(true)}
-          className="group flex items-center gap-2.5 px-4 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-full shadow-lg hover:shadow-xl transition-all duration-200 transform hover:-translate-y-0.5 cursor-pointer font-medium text-xs sm:text-sm border border-blue-500/50"
+          className="flex items-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-full shadow-md hover:shadow-lg transition-colors cursor-pointer font-medium text-xs sm:text-sm border border-blue-700/20"
           aria-label="Open ISense AI Assistant"
         >
-          <div className="relative flex items-center justify-center">
-            <Bot className="w-5 h-5 text-white" />
-            <span className="absolute -top-1 -right-1 flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-            </span>
-          </div>
+          <Bot className="w-4 h-4 text-white" />
           <span>Ask ISense AI</span>
-          <Sparkles className="w-3.5 h-3.5 text-amber-300 opacity-90 group-hover:rotate-12 transition-transform" />
         </button>
       )}
     </div>

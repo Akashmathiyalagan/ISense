@@ -3,7 +3,9 @@ import { useAuth } from '../hooks/useAuth';
 import { PageHeader } from '../components/layout/PageHeader';
 import { Button } from '../components/common/Button';
 import { UserRole } from '../types/user';
-import { Check, User as UserIcon, Building, Mail, Phone, Shield } from 'lucide-react';
+import { formatRoleLabel } from '../utils/roles';
+import { CountryPhoneInput } from '../components/common/CountryPhoneInput';
+import { Check, User as UserIcon, Building, Mail, Shield } from 'lucide-react';
 
 export const Profile: React.FC = () => {
   const { currentUser, updateProfile } = useAuth();
@@ -49,7 +51,7 @@ export const Profile: React.FC = () => {
           </div>
           <div>
             <h3 className="text-lg font-bold text-slate-900">{fullName}</h3>
-            <p className="text-xs text-slate-500">{organisation} • {userType}</p>
+            <p className="text-xs text-slate-500">{organisation} • {formatRoleLabel(currentUser)}</p>
           </div>
         </div>
 
@@ -94,16 +96,12 @@ export const Profile: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">Phone Number</label>
-              <div className="relative">
-                <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="tel"
-                  required
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  className="w-full bg-white border border-slate-300 rounded-lg pl-9 pr-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
+              <CountryPhoneInput
+                required
+                value={phone}
+                onChange={setPhone}
+                placeholder="9876543210"
+              />
             </div>
 
             <div>

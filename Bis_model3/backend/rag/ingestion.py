@@ -55,14 +55,28 @@ def parse_markdown_with_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
 
 def extract_text_from_pdf(file_path: str) -> Tuple[str, List[Tuple[int, str]]]:
     """
-    Extracts text from PDF preserving page numbers using pdfminer.high_level.
-    Returns full text and a list of (page_num, page_text).
+    Extracts text from text-based PDFs preserving page numbers using pdfminer.high_level.
+    Note: Does NOT perform OCR on scanned image-only PDFs.
+    Raises ValueError on missing/empty/corrupt PDFs so they are never silently ingested.
     """
+    if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+        raise ValueError("PDF file is empty (0 bytes).")
+
+    with open(file_path, "rb") as f:
+        header = f.read(16)
+    if not header.lstrip().startswith(b"%PDF-"):
+        raise ValueError("Invalid PDF signature: file does not start with %PDF-.")
+
     try:
         from pdfminer.high_level import extract_pages
         from pdfminer.layout import LTTextContainer
-        pages_content = []
-        full_text_list = []
+    except ImportError as exc:
+        logger.error("pdfminer.six is not installed; cannot extract PDF text.")
+        raise RuntimeError("PDF extraction dependency (pdfminer.six) is unavailable.") from exc
+
+    try:
+        pages_content: List[Tuple[int, str]] = []
+        full_text_list: List[str] = []
         for page_idx, page_layout in enumerate(extract_pages(file_path)):
             page_str = ""
             for element in page_layout:
@@ -74,13 +88,12 @@ def extract_text_from_pdf(file_path: str) -> Tuple[str, List[Tuple[int, str]]]:
                 full_text_list.append(cleaned)
         return "\n\n".join(full_text_list), pages_content
     except Exception as e:
-        logger.warning(f"PDF extraction failed with pdfminer: {e}")
-        try:
-            with open(file_path, "rb") as f:
-                raw = f.read().decode("utf-8", errors="ignore")
-                return clean_text(raw), [(1, clean_text(raw))]
-        except Exception:
-            return "", []
+        logger.warning(
+            "PDF extraction failed for '%s' (%s)",
+            os.path.basename(file_path),
+            type(e).__name__,
+        )
+        raise ValueError(f"Malformed or unreadable PDF ({type(e).__name__}).") from e
 
 def extract_text_from_docx(file_path: str) -> str:
     """Extracts text from DOCX files without third-party dependencies using built-in zipfile."""
@@ -291,7 +304,14 @@ class RegulatoryIngestionPipeline:
             with open(filepath, "r", encoding="utf-8", errors="replace") as f:
                 raw_text = f.read()
         elif ext in [".pdf"]:
-            raw_text, _ = extract_text_from_pdf(filepath)
+            try:
+                raw_text, _ = extract_text_from_pdf(filepath)
+            except (ValueError, RuntimeError) as pdf_err:
+                logger.warning("Skipping corrupt/unreadable PDF '%s': %s", filename, pdf_err)
+                return None, [], {
+                    "status": "error",
+                    "message": f"PDF extraction failed for '{filename}': {pdf_err}",
+                }
         elif ext in [".docx"]:
             raw_text = extract_text_from_docx(filepath)
         elif ext in [".json"]:

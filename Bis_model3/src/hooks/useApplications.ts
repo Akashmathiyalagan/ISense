@@ -12,6 +12,9 @@ export const useApplications = () => {
   const { refreshTrigger } = useRealtime();
 
   const fetchApplications = useCallback(async () => {
+    setIsLoading(true);
+    setError(null);
+
     try {
       const data = await applicationApi.getApplications();
       setApplications(data);
@@ -23,7 +26,7 @@ export const useApplications = () => {
   }, []);
 
   useEffect(() => {
-    fetchApplications();
+    void fetchApplications();
   }, [fetchApplications, refreshTrigger]);
 
   const createApplication = async (payload: {
@@ -36,9 +39,11 @@ export const useApplications = () => {
     standardTitle?: string;
   }) => {
     setIsLoading(true);
+    setError(null);
+
     try {
       const newApp = await applicationApi.createApplication(payload);
-      setApplications(prev => [newApp, ...prev]);
+      setApplications((prev) => [newApp, ...prev]);
       return newApp;
     } catch (err) {
       setError(handleApiError(err));

@@ -1,5 +1,5 @@
 import React, { useRef, useEffect } from 'react';
-import { Bot, Sparkles, RefreshCw, MessageSquare } from 'lucide-react';
+import { Bot, Sparkles, RefreshCw, AlertCircle, X } from 'lucide-react';
 import { useAIChat } from '../../hooks/useAIChat';
 import { ChatMessage } from './ChatMessage';
 import { ChatInput } from './ChatInput';
@@ -15,7 +15,16 @@ export const AIChat: React.FC<AIChatProps> = ({
   className = '',
   onAttachDocument,
 }) => {
-  const { messages, isSending, sendMessage, clearChat } = useAIChat(applicationId);
+  const {
+    messages,
+    isSending,
+    error,
+    canRetry,
+    sendMessage,
+    retryLastMessage,
+    clearError,
+    clearChat,
+  } = useAIChat(applicationId);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const suggestedQuestions = [
@@ -89,6 +98,41 @@ export const AIChat: React.FC<AIChatProps> = ({
               <Bot className="w-4 h-4 animate-pulse" />
             </div>
             <span className="animate-pulse">Retrieving grounded clauses from BIS knowledge base...</span>
+          </div>
+        )}
+
+        {error && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-3 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="font-semibold">Unable to complete AI request</p>
+                <p className="text-rose-700 mt-0.5 break-words">{error}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {canRetry && (
+                <button
+                  type="button"
+                  onClick={retryLastMessage}
+                  disabled={isSending}
+                  className="px-2 py-1 rounded bg-white border border-rose-300 text-rose-700 hover:bg-rose-100 font-semibold transition-colors"
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={clearError}
+                aria-label="Dismiss error"
+                className="p-1 text-rose-500 hover:text-rose-700 rounded transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
         <div ref={messagesEndRef} />

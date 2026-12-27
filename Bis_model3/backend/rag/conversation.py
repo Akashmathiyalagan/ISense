@@ -1,14 +1,18 @@
 import os
 import re
+import unicodedata
 import json
 import uuid
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional, Tuple
-from threading import Lock
+import time
+from threading import RLock
 
 from rag.models import KnowledgeChunk
 from rag.standard_detector import detect_bis_standard_structured, KNOWN_BIS_STANDARDS_CATALOG
+from db.database import get_database_url, get_db
+from db.models import RagConversation, RagMessage, User
 
 logger = logging.getLogger("isense_conversation")
 
@@ -52,69 +56,86 @@ STATUTORY_DISCLAIMER_SUFFIX = (
 )
 
 GREETING_WORDS = {
-    "hi", "hello", "hey", "greetings", "good morning", "good afternoon",
-    "good evening", "howdy", "namaste", "hola", "hi there", "hello there", "hey there",
-    "start", "menu"
+    "hi", "hello", "hey", "greetings", "good morning",
+    "good afternoon", "good evening", "howdy", "namaste",
+    "namaskar", "hola", "hiya", "yo", "start", "menu",
+    "vanakkam", "vanakam", "vanakkom", "namaskaram",
+    "epdi irukeenga", "eppadi irukkinga", "epdi iruka",
+    "kaise ho", "kaise hain", "pranam", "sukhamano",
+    "hello there", "hi there", "hey there",
+    "வணக்கம்", "நலமா", "नमस्ते", "नमस्कार",
+    "नमस्कारम्", "സുഖമാണോ", "നമസ്കാരം"
 }
 
 FAREWELL_WORDS = {
-    "bye", "goodbye", "bye bye", "see you", "see ya", "talk to you later",
-    "cya", "take care", "good night", "have a good day", "farewell"
+    "bye", "goodbye", "bye bye", "see you", "see ya",
+    "talk to you later", "cya", "take care",
+    "good night", "have a good day", "farewell",
+    "poitu varen", "poyittu varen", "போயிட்டு வரேன்",
+    "अलविदा", "फिर मिलेंगे", "വീണ്ടും കാണാം"
 }
 
 THANKS_WORDS = {
-    "thanks", "thank you", "thx", "thanks a lot", "thank you so much",
-    "many thanks", "appreciate it", "thank u", "ty"
+    "thanks", "thank you", "thx", "thanks a lot",
+    "thank you so much", "many thanks", "appreciate it",
+    "thank u", "ty", "nandri", "romba nandri",
+    "நன்றி", "மிக்க நன்றி", "धन्यवाद", "शुक्रिया",
+    "നന്ദി", "വളരെ നന്ദി"
 }
 
-def is_greeting(text: str) -> bool:
-    if not text:
+def _normalize_intent_text(text: str) -> str:
+    value = (text or "").casefold().strip()
+    value = re.sub(r"(.)\1{2,}", r"\1", value)
+
+    # Preserve Unicode letters, numbers and combining marks.
+    # This is essential for Tamil, Hindi and Malayalam scripts.
+    value = "".join(
+        char if (
+            char.isspace()
+            or unicodedata.category(char)[0] in {"L", "N", "M"}
+        ) else " "
+        for char in value
+    )
+
+    return " ".join(value.split())
+
+
+def _is_short_intent_phrase(text: str, phrases: set) -> bool:
+    clean = _normalize_intent_text(text)
+    if not clean or len(clean.split()) > 5:
         return False
-    clean = text.lower().strip()
-    clean_no_punct = re.sub(r'[^\w\s]', '', clean).strip()
-    if clean_no_punct in GREETING_WORDS:
+    return clean in phrases
+
+
+def is_greeting(text: str) -> bool:
+    clean = _normalize_intent_text(text)
+    if not clean:
+        return False
+
+    if clean in GREETING_WORDS:
         return True
-    words = clean_no_punct.split()
-    if 1 <= len(words) <= 3:
-        if words[0] in {"hi", "hello", "hey", "namaste", "greetings", "howdy", "hola"}:
-            non_greeting = set(words) - {"hi", "hello", "hey", "namaste", "greetings", "howdy", "hola", "there", "isense", "assistant", "bot"}
-            if not non_greeting:
-                return True
-        if len(words) >= 2 and words[0] == "good" and words[1] in {"morning", "afternoon", "evening", "day"}:
-            return True
+
+    # English greeting variants with harmless conversational suffixes.
+    words = clean.split()
+    if len(words) <= 3 and words[0] in {
+        "hi", "hello", "hey", "hiya", "howdy", "namaste",
+        "namaskar", "hola", "greetings"
+    }:
+        return all(
+            word in {"hi", "hello", "hey", "hiya", "there",
+                     "isense", "assistant", "bot", "friend"}
+            for word in words
+        )
+
     return False
+
 
 def is_farewell(text: str) -> bool:
-    if not text:
-        return False
-    clean = text.lower().strip()
-    clean_no_punct = re.sub(r'[^\w\s]', '', clean).strip()
-    if clean_no_punct in FAREWELL_WORDS:
-        return True
-    words = clean_no_punct.split()
-    if 1 <= len(words) <= 3:
-        if words[0] in {"bye", "goodbye", "cya", "farewell"}:
-            return True
-        if len(words) >= 2 and words[0] == "see" and words[1] in {"you", "ya"}:
-            return True
-        if len(words) >= 2 and words[0] == "take" and words[1] == "care":
-            return True
-    return False
+    return _is_short_intent_phrase(text, FAREWELL_WORDS)
+
 
 def is_thanks(text: str) -> bool:
-    if not text:
-        return False
-    clean = text.lower().strip()
-    clean_no_punct = re.sub(r'[^\w\s]', '', clean).strip()
-    if clean_no_punct in THANKS_WORDS:
-        return True
-    words = clean_no_punct.split()
-    if 1 <= len(words) <= 4:
-        if any(w in words for w in ["thank", "thanks", "thx", "appreciate"]):
-            if not any(w in words for w in ["standard", "test", "tests", "doc", "document", "documents", "fee", "fees", "cost", "is", "qco"]):
-                return True
-    return False
-
+    return _is_short_intent_phrase(text, THANKS_WORDS)
 
 class ConversationState:
     """Represents the structured multi-turn conversation state."""
@@ -306,40 +327,285 @@ class ConversationState:
         )
 
 
+class _CrossProcessFileLock:
+    """Portable cross-process exclusive file lock using O_CREAT | O_EXCL."""
+
+    def __init__(self, lock_path: str, timeout: float = 15.0, stale_after: float = 30.0):
+        self.lock_path = lock_path
+        self.timeout = timeout
+        self.stale_after = stale_after
+        self._fd: Optional[int] = None
+
+    def __enter__(self):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                self._fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                os.write(self._fd, f"{os.getpid()}".encode("ascii"))
+                return self
+            except FileExistsError:
+                try:
+                    age = time.time() - os.path.getmtime(self.lock_path)
+                    if age > self.stale_after:
+                        os.unlink(self.lock_path)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for conversation lock: {self.lock_path}")
+                time.sleep(0.01)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        try:
+            os.unlink(self.lock_path)
+        except OSError:
+            pass
+
+
 class ConversationStore:
-    """Thread-safe persistent session store with disk caching and TTL cleanup."""
+    """Thread-safe and process-safe persistent session store with atomic disk merge."""
 
     def __init__(self, storage_dir: Optional[str] = None):
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        self.storage_dir = storage_dir or os.path.join(base_dir, "storage")
-        os.makedirs(self.storage_dir, exist_ok=True)
-        self.file_path = os.path.join(self.storage_dir, "conversations.json")
-        self._lock = Lock()
+        self._lock = RLock()
         self._cache: Dict[str, ConversationState] = {}
+        self._deleted_ids: set[str] = set()
+        self._last_mtime_ns: int = 0
+
+        self._use_pg = bool(get_database_url()) and not storage_dir
+        if self._use_pg:
+            self.storage_dir = ""
+            self.file_path = ""
+            self._lock_path = ""
+            return
+
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        configured_file = os.getenv("ISENSE_CONVERSATIONS_FILE")
+
+        if configured_file and not storage_dir:
+            self.file_path = os.path.abspath(configured_file)
+            self.storage_dir = os.path.dirname(self.file_path)
+        else:
+            self.storage_dir = storage_dir or os.path.join(base_dir, "storage")
+            self.file_path = os.path.join(self.storage_dir, "conversations.json")
+
+        os.makedirs(self.storage_dir, exist_ok=True)
+        self._lock_path = f"{self.file_path}.lock"
         self._load()
+
+    def _pg_enabled(self) -> bool:
+        return self._use_pg
+
+    @staticmethod
+    def _parse_dt(ts: Optional[str]) -> datetime:
+        if ts:
+            try:
+                dt = datetime.fromisoformat(ts)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt
+            except Exception:
+                pass
+        return datetime.now(timezone.utc)
+
+    def _load_from_pg_unlocked(self, conversation_id: str) -> Optional[ConversationState]:
+        with get_db() as db:
+            conv = (
+                db.query(RagConversation)
+                .filter(RagConversation.id == conversation_id, RagConversation.deleted_at.is_(None))
+                .first()
+            )
+            if conv is None:
+                return None
+            msgs = (
+                db.query(RagMessage)
+                .filter(RagMessage.conversation_id == conversation_id)
+                .order_by(RagMessage.created_at.asc())
+                .all()
+            )
+            turns = [
+                {
+                    "id": m.id,
+                    "role": m.role,
+                    "content": m.content,
+                    "intent": INTENT_GENERAL_INQUIRY,
+                    "timestamp": m.created_at.isoformat() if m.created_at else datetime.now(timezone.utc).isoformat(),
+                }
+                for m in msgs
+            ]
+            return ConversationState(
+                conversation_id=conv.id,
+                user_id=conv.user_id,
+                channel="web",
+                product_name=conv.title or None,
+                turns=turns,
+                created_at=conv.created_at.isoformat() if conv.created_at else None,
+                updated_at=conv.updated_at.isoformat() if conv.updated_at else None,
+            )
+
+    def _persist_to_pg_unlocked(self, state: ConversationState) -> None:
+        if not state.user_id:
+            return
+        with get_db() as db:
+            user_exists = db.query(User.id).filter(User.id == state.user_id).first() is not None
+            if not user_exists:
+                return
+            conv = db.query(RagConversation).filter(RagConversation.id == state.conversation_id).first()
+            now_dt = datetime.now(timezone.utc)
+            title = (state.product_name or "")[:300]
+            if conv is None:
+                conv = RagConversation(
+                    id=state.conversation_id,
+                    user_id=state.user_id,
+                    title=title,
+                    deleted_at=None,
+                    created_at=self._parse_dt(state.created_at),
+                    updated_at=now_dt,
+                )
+                db.add(conv)
+                db.flush()
+            else:
+                conv.user_id = state.user_id
+                conv.title = title
+                conv.deleted_at = None
+                conv.updated_at = now_dt
+                db.flush()
+
+            existing_ids = {
+                row[0]
+                for row in db.query(RagMessage.id).filter(RagMessage.conversation_id == state.conversation_id).all()
+            }
+            for turn in state.turns:
+                tid = str(turn.get("id") or f"trn-{uuid.uuid4().hex[:8]}")[:64]
+                if tid in existing_ids:
+                    continue
+                role = str(turn.get("role") or "user")
+                if role not in ("user", "assistant", "system"):
+                    role = "user"
+                db.add(
+                    RagMessage(
+                        id=tid,
+                        conversation_id=state.conversation_id,
+                        user_id=state.user_id,
+                        role=role,
+                        content=str(turn.get("content") or ""),
+                        citations_json=[],
+                        created_at=self._parse_dt(turn.get("timestamp")),
+                    )
+                )
+                existing_ids.add(tid)
+
+    def _read_disk_unlocked(self) -> Dict[str, ConversationState]:
+        if not os.path.exists(self.file_path):
+            return {}
+        try:
+            with open(self.file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return {cid: ConversationState.from_dict(cdata) for cid, cdata in data.items()}
+        except Exception as e:
+            logger.warning(f"Could not load conversations from {self.file_path}: {e}")
+            return {}
+
+    def _merge_states(self, target: ConversationState, incoming: ConversationState) -> ConversationState:
+        """Merge turns from incoming disk state into target without losing updates."""
+        seen_turn_ids = {t.get("id") for t in target.turns if t.get("id")}
+        added = False
+        for t in incoming.turns:
+            tid = t.get("id")
+            if tid and tid not in seen_turn_ids:
+                target.turns.append(t)
+                seen_turn_ids.add(tid)
+                added = True
+        if added:
+            target.turns.sort(key=lambda t: t.get("timestamp", ""))
+        target.state_version = max(target.state_version, incoming.state_version)
+        if incoming.updated_at and (not target.updated_at or incoming.updated_at > target.updated_at):
+            target.updated_at = incoming.updated_at
+        return target
+
+    def _refresh_if_changed_unlocked(self):
+        if not os.path.exists(self.file_path):
+            return
+        try:
+            mtime_ns = os.stat(self.file_path).st_mtime_ns
+        except OSError:
+            return
+        if mtime_ns != self._last_mtime_ns:
+            with _CrossProcessFileLock(self._lock_path):
+                disk_states = self._read_disk_unlocked()
+            for cid, dstate in disk_states.items():
+                if cid in self._deleted_ids:
+                    continue
+                if cid not in self._cache:
+                    self._cache[cid] = dstate
+                elif dstate.state_version > self._cache[cid].state_version:
+                    self._cache[cid] = dstate
+            self._last_mtime_ns = mtime_ns
 
     def _load(self):
         with self._lock:
+            disk_states = self._read_disk_unlocked()
+            self._cache.update(disk_states)
             if os.path.exists(self.file_path):
                 try:
-                    with open(self.file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        for cid, cdata in data.items():
-                            self._cache[cid] = ConversationState.from_dict(cdata)
-                except Exception as e:
-                    logger.warning(f"Could not load conversations from {self.file_path}: {e}")
+                    self._last_mtime_ns = os.stat(self.file_path).st_mtime_ns
+                except OSError:
+                    pass
 
-    def _save(self):
-        with self._lock:
+    def _save(self, active_cid: Optional[str] = None):
+        with self._lock, _CrossProcessFileLock(self._lock_path):
+            disk_states = self._read_disk_unlocked()
+            for cid, dstate in disk_states.items():
+                if cid in self._deleted_ids:
+                    continue
+                if cid not in self._cache:
+                    self._cache[cid] = dstate
+                elif cid == active_cid:
+                    self._cache[cid] = self._merge_states(self._cache[cid], dstate)
+                elif dstate.state_version > self._cache[cid].state_version:
+                    self._cache[cid] = dstate
+
+            tmp_path = f"{self.file_path}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
             try:
                 serializable = {cid: state.to_dict() for cid, state in self._cache.items()}
-                with open(self.file_path, "w", encoding="utf-8") as f:
+                with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(serializable, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_path, self.file_path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
+                self._deleted_ids.clear()
+                self._last_mtime_ns = os.stat(self.file_path).st_mtime_ns
             except Exception as e:
                 logger.error(f"Failed to persist conversations to {self.file_path}: {e}")
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
     def get(self, conversation_id: str) -> Optional[ConversationState]:
         with self._lock:
+            if self._pg_enabled():
+                state = self._cache.get(conversation_id)
+                if state is not None:
+                    return state
+                state = self._load_from_pg_unlocked(conversation_id)
+                if state is not None:
+                    self._cache[conversation_id] = state
+                return state
+            self._refresh_if_changed_unlocked()
             return self._cache.get(conversation_id)
 
     def get_or_create(
@@ -349,7 +615,16 @@ class ConversationStore:
         channel: str = "web"
     ) -> ConversationState:
         with self._lock:
-            state = self._cache.get(conversation_id)
+            if self._pg_enabled():
+                state = self._cache.get(conversation_id)
+                if state is None:
+                    state = self._load_from_pg_unlocked(conversation_id)
+                    if state is not None:
+                        self._cache[conversation_id] = state
+            else:
+                self._refresh_if_changed_unlocked()
+                state = self._cache.get(conversation_id)
+
             if state is None:
                 state = ConversationState(
                     conversation_id=conversation_id,
@@ -357,47 +632,157 @@ class ConversationStore:
                     channel=channel
                 )
                 self._cache[conversation_id] = state
-            else:
-                if user_id and not state.user_id:
-                    state.user_id = user_id
+                if self._pg_enabled():
+                    self._persist_to_pg_unlocked(state)
+                return state
+
+            # A conversation cannot move between Web and WhatsApp.
+            if state.channel != channel:
+                raise PermissionError(
+                    "Conversation channel mismatch."
+                )
+
+            if channel == "web":
+                if user_id:
+                    if state.user_id and state.user_id != user_id:
+                        raise PermissionError(
+                            "This conversation belongs to another user."
+                        )
+
+                    # Never allow an existing conversation with history
+                    # to be claimed by a different authenticated user.
+                    if not state.user_id and state.turns:
+                        raise PermissionError(
+                            "Legacy conversation ownership cannot be verified."
+                        )
+
+                    if not state.user_id:
+                        state.user_id = user_id
+                        if self._pg_enabled():
+                            self._persist_to_pg_unlocked(state)
+
+                elif state.user_id:
+                    raise PermissionError(
+                        "Authentication required for this conversation."
+                    )
+
             return state
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     def save(self, state: ConversationState):
         state.updated_at = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._cache[state.conversation_id] = state
-        self._save()
+            if self._pg_enabled():
+                self._persist_to_pg_unlocked(state)
+            else:
+                self._save(active_cid=state.conversation_id)
 
     def delete(self, conversation_id: str) -> bool:
         removed = False
         with self._lock:
             if conversation_id in self._cache:
                 del self._cache[conversation_id]
+                self._deleted_ids.add(conversation_id)
                 removed = True
+            if self._pg_enabled():
+                with get_db() as db:
+                    deleted_rows = (
+                        db.query(RagConversation)
+                        .filter(RagConversation.id == conversation_id)
+                        .delete(synchronize_session=False)
+                    )
+                    if deleted_rows > 0:
+                        removed = True
+                return removed
         if removed:
             self._save()
         return removed
 
+    def delete_by_user(self, user_id: str) -> int:
+        if not user_id:
+            return 0
+        removed_ids: set[str] = set()
+        with self._lock:
+            for cid, state in list(self._cache.items()):
+                if state.user_id == user_id:
+                    del self._cache[cid]
+                    self._deleted_ids.add(cid)
+                    removed_ids.add(cid)
+            if self._pg_enabled():
+                with get_db() as db:
+                    pg_ids = [
+                        row[0]
+                        for row in db.query(RagConversation.id)
+                        .filter(RagConversation.user_id == user_id)
+                        .all()
+                    ]
+                    if pg_ids:
+                        db.query(RagConversation).filter(
+                            RagConversation.user_id == user_id
+                        ).delete(synchronize_session=False)
+                        removed_ids.update(pg_ids)
+                return len(removed_ids)
+        if removed_ids:
+            self._save()
+        return len(removed_ids)
+
     def cleanup_expired(self, ttl_seconds: int = 172800) -> int:
         """Removes conversations inactive for longer than TTL (default 48h)."""
         now = datetime.now(timezone.utc)
-        removed_count = 0
+        removed_ids: set[str] = set()
         with self._lock:
             to_delete = []
             for cid, state in self._cache.items():
                 try:
                     updated = datetime.fromisoformat(state.updated_at)
+                    if updated.tzinfo is None:
+                        updated = updated.replace(tzinfo=timezone.utc)
                     if (now - updated).total_seconds() > ttl_seconds:
                         to_delete.append(cid)
                 except Exception:
                     pass
             for cid in to_delete:
                 del self._cache[cid]
-                removed_count += 1
-        if removed_count > 0:
+                removed_ids.add(cid)
+            if self._pg_enabled():
+                cutoff = now - timedelta(seconds=ttl_seconds)
+                with get_db() as db:
+                    pg_ids = [
+                        row[0]
+                        for row in db.query(RagConversation.id)
+                        .filter(RagConversation.updated_at < cutoff)
+                        .all()
+                    ]
+                    if pg_ids:
+                        db.query(RagConversation).filter(
+                            RagConversation.updated_at < cutoff
+                        ).delete(synchronize_session=False)
+                        removed_ids.update(pg_ids)
+                if removed_ids:
+                    logger.info(f"Cleaned up {len(removed_ids)} expired conversation(s).")
+                return len(removed_ids)
+        if removed_ids:
             self._save()
-            logger.info(f"Cleaned up {removed_count} expired conversation(s).")
-        return removed_count
+            logger.info(f"Cleaned up {len(removed_ids)} expired conversation(s).")
+        return len(removed_ids)
 
 
 # ==============================================================================
@@ -516,11 +901,39 @@ def classify_intent(query: str, state: Optional[ConversationState] = None) -> st
 # Entity Extraction
 # ==============================================================================
 
+def _is_standard_identifier(text: str) -> bool:
+    """Return True if text is an Indian Standard / ISO identifier, not a product name."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return False
+    return bool(
+        re.match(
+            r"^(?:is|iso|iec)\s*[-:]?\s*\d{2,6}(?:\s*(?:\(\s*part\s*\d+\s*\)|part\s*\d+))?(?:\s*[:\-]\s*\d{4})?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+    )
+
+
+def extract_standard_codes(query: str) -> List[str]:
+    """Extract distinct IS/ISO standard identifiers (e.g. 'IS 16102', 'IS 13252') in order."""
+    matches = re.findall(r"\b(?:IS|ISO)\s*[-:]?\s*\d{2,6}\b", query or "", re.IGNORECASE)
+    seen = set()
+    result: List[str] = []
+    for m in matches:
+        norm = re.sub(r"^(IS|ISO)\s*[-:]?\s*(\d+)$", r"\1 \2", m.upper().strip())
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
+
+
 def extract_product_entity(query: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     """
     Detects product name and matching catalog standard.
     Supports arbitrary uncatalogued commodities (e.g. 'back bag', 'backpack', 'water bottle')
     as well as catalogued products and explicit transition phrases.
+    Never classifies IS/ISO standard numbers (e.g. 'IS 999999', 'IS 161') as product names.
     """
     q_lower = (query or "").lower().strip()
     if not q_lower:
@@ -537,8 +950,8 @@ def extract_product_entity(query: str) -> Tuple[Optional[str], Optional[Dict[str
     transition_patterns = [
         r"(?:now\s+tell\s+me\s+about|tell\s+me\s+about|what\s+about|how\s+about|switch\s+to|what\s+for)\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$|\bfor\b|\bin\b|\bunders?\b)",
         r"(?:i\s+(?:made|make|manufacture|produce|sell)|we\s+(?:make|manufacture|produce|sell)|our\s+product\s+is)\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$|\bfor\b|\bin\b|\bunders?\b)",
-        r"(?:standard\s+for|certification\s+for|documents?\s+(?:for|needed\s+for|required\s+for)|tests?\s+(?:for|required\s+for)|testing\s+(?:for|requirements?\s+for))\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
-        r"(?:what\s+standard\s+(?:covers|applies\s+to)|which\s+standard\s+(?:covers|applies\s+to)|standards?\s+(?:covering|applies\s+to))\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
+        r"(?:standard\s+for|certification\s+for|documents?\s+(?:(?:are|is)\s+)?(?:for|needed\s+for|required\s+for)|tests?\s+(?:(?:are|is)\s+)?(?:for|required\s+for)|testing\s+(?:for|requirements?\s+for))\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
+        r"(?:what\s+standard\s+(?:covers|applies\s+to)|which\s+standard\s+(?:covers|applies\s+to)|standards?\s+(?:covering|applies\s+to)|(?:apply|applies)\s+to)\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
         r"(?:is\s+)?(?:bis\s+)?(?:certification|license|registration)\s+(?:needed|required|mandatory)?\s+(?:for|on)?\s+(?:a|an|the)?\s*([a-zA-Z0-9\s\-_]+?)(?:\?|\.|\,|$)",
     ]
     for pat in transition_patterns:
@@ -547,7 +960,13 @@ def extract_product_entity(query: str) -> Tuple[Optional[str], Optional[Dict[str
             extracted = m.group(1).strip()
             clean = re.sub(r'^(?:a|an|the|my|our|this)\s+', '', extracted).strip()
             clean = re.sub(r'\b(in india|imported|domestic|please|today|now)\b', '', clean).strip()
-            if clean and len(clean) >= 2 and clean not in GREETING_WORDS and clean not in GENERIC_PRODUCT_STOPWORDS:
+            if (
+                clean
+                and len(clean) >= 2
+                and not _is_standard_identifier(clean)
+                and clean not in GREETING_WORDS
+                and clean not in GENERIC_PRODUCT_STOPWORDS
+            ):
                 # Check known catalog for candidate
                 catalog_match = None
                 for entry in KNOWN_BIS_STANDARDS_CATALOG:
@@ -563,12 +982,13 @@ def extract_product_entity(query: str) -> Tuple[Optional[str], Optional[Dict[str
             if re.search(pattern, q_lower):
                 return kw, entry
 
-    # 3. Structured detector check
+    # 3. Structured detector check (skip if query only names a standard code)
     det = detect_bis_standard_structured(query)
-    if det.is_supported and det.candidate:
+    if det.is_supported and det.candidate and not extract_standard_codes(query):
         name = det.candidate.keywords[0] if det.candidate.keywords else det.candidate.standard_title
-        catalog_match = next((e for e in KNOWN_BIS_STANDARDS_CATALOG if e["standard_code"] == det.candidate.standard_code), None)
-        return name, catalog_match
+        if name and not _is_standard_identifier(name):
+            catalog_match = next((e for e in KNOWN_BIS_STANDARDS_CATALOG if e["standard_code"] == det.candidate.standard_code), None)
+            return name, catalog_match
 
     # 4. Short standalone product candidate (1 to 4 words)
     words = re.findall(r'\b[a-zA-Z0-9\-]+\b', q_lower)
@@ -627,7 +1047,7 @@ def extract_product_entity(query: str) -> Tuple[Optional[str], Optional[Dict[str
         if not (is_greeting_match or is_origin or is_yes_no or is_intent_phrase or is_generic_stop):
             clean_cand = re.sub(r'^(?:a|an|the|my|our|this)\s+', '', query_as_phrase).strip()
             clean_cand = re.sub(r'\b(in india|imported|domestic|please|today|now)\b', '', clean_cand).strip()
-            if clean_cand and len(clean_cand) >= 2 and clean_cand not in GENERIC_PRODUCT_STOPWORDS:
+            if clean_cand and len(clean_cand) >= 2 and not _is_standard_identifier(clean_cand) and clean_cand not in GENERIC_PRODUCT_STOPWORDS:
                 # Check known catalog for match
                 catalog_match = None
                 for entry in KNOWN_BIS_STANDARDS_CATALOG:
@@ -711,8 +1131,13 @@ class ConversationalBISAssistant:
                 state.manufacturing_country = application_context.get("countryOfOrigin")
                 state.import_status = "domestic" if country == "india" else "imported"
 
-        # 2. Check for statutory boundary violations
-        if any(w in msg_lower for w in ["issue license", "issue me a bis", "officially approve", "guarantee certification", "grant certificate", "grant license"]):
+        # 2. Check for statutory boundary violations on user intent only (never on embedded evidence/disclaimers)
+        intent_text_for_guardrail = msg_lower.split("retrieved scope evidence:", 1)[0].split("catalogue candidates", 1)[0]
+        is_assessment_prompt = msg_lower.startswith("perform a preliminary, evidence-grounded bis product-scope assessment")
+        if not is_assessment_prompt and any(
+            w in intent_text_for_guardrail
+            for w in ["issue license", "issue me a bis", "officially approve", "guarantee certification", "grant certificate", "grant license"]
+        ):
             resp = self._handle_statutory_boundary()
             state.add_turn("user", msg_clean, intent="statutory_boundary")
             state.add_turn("assistant", resp["content"], intent="statutory_boundary")
@@ -750,31 +1175,58 @@ class ConversationalBISAssistant:
             return resp
 
         # 5. Extract entities from current turn
-        prod_entity, catalog_entry = extract_product_entity(msg_clean)
+        mentioned_standards = extract_standard_codes(msg_clean)
+        is_comparison_query = (
+            len(mentioned_standards) >= 2
+            or any(w in msg_lower for w in ("compare", "comparison", "difference between", "versus", " vs "))
+        )
+        prod_entity, catalog_entry = (None, None) if is_comparison_query else extract_product_entity(msg_clean)
         origin_status, country = extract_origin_entity(msg_clean)
 
-        # Detect product change
+        # Detect product change (do not switch if both resolve to the same standard)
         if prod_entity:
             new_prod = prod_entity.lower().strip()
             old_prod = (state.product_name or "").lower().strip()
+            same_standard = bool(
+                catalog_entry
+                and state.candidate_standard
+                and catalog_entry.get("standard_code") == state.candidate_standard
+            )
             is_product_change = bool(
                 old_prod
                 and new_prod != old_prod
                 and new_prod not in old_prod
                 and old_prod not in new_prod
+                and not same_standard
             )
 
             if is_product_change:
                 logger.info(f"Product change detected: '{old_prod}' -> '{new_prod}'. Resetting product-specific context.")
                 state.switch_product(new_product=new_prod, catalog_entry=catalog_entry)
             else:
-                state.product_name = new_prod
-                if catalog_entry:
+                if not old_prod:
+                    state.product_name = new_prod
+                if catalog_entry and not state.candidate_standard:
                     state.candidate_standard = catalog_entry["standard_code"]
                     state.candidate_standards = [catalog_entry["standard_code"]]
                     state.candidate_title = catalog_entry.get("standard_title")
                     state.product_category = catalog_entry.get("category")
                     state.certification_scheme = catalog_entry.get("scheme")
+        elif state.product_name and not self._is_followup_query(msg_clean, state, mentioned_standards, is_comparison_query):
+            # User asked an independent question, different standard, or comparison;
+            # clear active product context so old product does not contaminate retrieval.
+            state.product_name = None
+            state.candidate_standard = None
+            state.candidate_standards = []
+            state.candidate_title = None
+            state.product_category = None
+            state.certification_scheme = None
+            state.import_status = None
+            state.manufacturing_country = None
+
+        if len(mentioned_standards) == 1 and not is_comparison_query and not state.candidate_standard:
+            state.candidate_standard = mentioned_standards[0]
+            state.candidate_standards = [mentioned_standards[0]]
 
         if origin_status:
             state.import_status = origin_status
@@ -817,7 +1269,11 @@ class ConversationalBISAssistant:
                 state.conversation_status = "active"
 
         # 8. Check if multi-turn clarification is required for incomplete queries
-        if state.current_intent in [INTENT_DOCUMENT_CHECKLIST, INTENT_APPLICATION_PROCEDURE]:
+        if (
+            state.current_intent in [INTENT_DOCUMENT_CHECKLIST, INTENT_APPLICATION_PROCEDURE]
+            and not is_comparison_query
+            and not mentioned_standards
+        ):
             if not state.product_name:
                 state.conversation_status = "awaiting_clarification"
                 state.pending_clarification_type = "product"
@@ -865,26 +1321,41 @@ class ConversationalBISAssistant:
         # 9. Context is complete or inquiry is direct. Build targeted query & execute RAG
         rag_query, active_filter = self._build_grounded_rag_query(msg_clean, state)
         
-        # Retrieve evidence
-        retrieval_results = self.rag_engine.retrieve_with_scores(
-            query=rag_query,
-            top_k=5,
-            standard_filter=active_filter
-        )
+        # Retrieve evidence once per logical turn and pass into answer_query
+        if hasattr(self.rag_engine, "_retrieve_regulatory_results"):
+            retrieval_results = self.rag_engine._retrieve_regulatory_results(
+                search_query=rag_query,
+                active_filter=active_filter,
+                top_k=8,
+            )
+        else:
+            retrieval_results = self.rag_engine.retrieve_with_scores(
+                query=rag_query,
+                top_k=8,
+                standard_filter=active_filter,
+            )
         retrieved_chunks = [r.chunk for r in retrieval_results]
 
         # Evidence Relevance Validation: A retrieval score alone is not proof of applicability
         verified_chunks = self._validate_evidence_relevance(retrieved_chunks, state, msg_clean)
+        verified_ids = {c.chunk_id for c in verified_chunks}
+        verified_results = [r for r in retrieval_results if r.chunk.chunk_id in verified_ids]
         retrieved_chunks = verified_chunks
 
-        # Route to standard RAG engine to evaluate query & support mock overrides
+        # Route to standard RAG engine reusing pre-retrieved results
         rag_res = self.rag_engine.answer_query(
             query=rag_query,
-            application_context=application_context
+            application_context=application_context,
+            pre_retrieved_results=verified_results,
         )
         if rag_res.get("insufficient_evidence"):
             content = rag_res.get("content", "")
-            if "does not provide sufficient" in content or "https://www.bis.gov.in" in content:
+            is_scope_guard = (
+                "Product Intent Clarification Required" in content
+                or "standard scope needs confirmation" in content
+                or "does not provide sufficient" in content
+            )
+            if is_scope_guard:
                 state.turns.append({"role": "assistant", "content": content, "timestamp": datetime.now(timezone.utc).isoformat()})
                 self.store.save(state)
                 return rag_res
@@ -919,15 +1390,68 @@ class ConversationalBISAssistant:
         return {
             "content": cleaned_content,
             "sources": citations,
-            "confidence": 0.95,
+            "confidence": rag_res.get("confidence", 0.0) if rag_res else 0.0,
             "insufficient_evidence": insufficient_flag,
-            "warnings": [],
+            "warnings": rag_res.get("warnings", []) if rag_res else [],
             "conversation_id": state.conversation_id,
             "status": state.conversation_status
         }
 
+    def _is_followup_query(
+        self,
+        user_msg: str,
+        state: ConversationState,
+        mentioned_standards: List[str],
+        is_comparison_query: bool,
+    ) -> bool:
+        """Return True only when user_msg is a follow-up to the active product/standard context."""
+        if is_comparison_query or len(mentioned_standards) >= 2:
+            return False
+
+        if state.conversation_status == "awaiting_clarification":
+            return True
+
+        q_lower = (user_msg or "").lower().strip()
+        # If user explicitly cites a different standard number, it is not a follow-up to the old standard
+        if mentioned_standards and state.candidate_standard:
+            cand_norm = re.sub(r"[^A-Z0-9]", "", state.candidate_standard.upper())
+            for ms in mentioned_standards:
+                ms_digits = re.sub(r"[^0-9]", "", ms)
+                if ms_digits and ms_digits not in cand_norm:
+                    return False
+
+        # Explicit follow-up references to the active conversation subject
+        followup_cues = (
+            "this product", "that product", "the product", "my product",
+            "previous", "above", "earlier", "the same", "supporting clause",
+            "which clause", "what clause", "documents required", "required documents",
+            "what documents", "which documents", "documents do i need",
+            "document checklist", "how to apply", "application procedure",
+            "what tests", "which tests", "tests are required", "testing requirements",
+            "is it mandatory", "does it", "is this", "what about",
+        )
+        if any(cue in q_lower for cue in followup_cues):
+            return True
+
+        # Mentions the active product or standard directly
+        if state.product_name and state.product_name in q_lower:
+            return True
+        if mentioned_standards and state.candidate_standard:
+            return True
+
+        # General BIS questions (e.g. "What is the purpose of BIS certification?") are independent
+        return False
+
     def _build_grounded_rag_query(self, user_msg: str, state: ConversationState) -> Tuple[str, Optional[str]]:
         """Constructs an evidence query that pulls procedural or technical documents based on intent."""
+        mentioned_standards = extract_standard_codes(user_msg)
+        is_comparison = (
+            len(mentioned_standards) >= 2
+            or any(w in (user_msg or "").lower() for w in ("compare", "comparison", "difference between", "versus", " vs "))
+        )
+        if is_comparison or len(mentioned_standards) >= 2:
+            return user_msg, None
+
         parts = [user_msg]
         active_filter = None
 
@@ -972,7 +1496,7 @@ class ConversationalBISAssistant:
         is_comparison_query = any(w in q_lower for w in ["compare", "comparison", "difference between", "versus", " vs "])
 
         standard_product_domain = {
-            "IS 9873": ["toy", "toys", "rc car", "remote control car", "remote control toy", "game", "doll"],
+            "IS 9873": ["toy", "toys", "remote control toy", "game", "doll"],
             "IS 16102": ["led", "lamp", "bulb", "lighting", "tube light"],
             "IS 4151": ["helmet", "headgear", "motorcycle helmet", "two-wheeler"],
             "IS 374": ["fan", "ceiling fan", "bldc"],
@@ -1019,8 +1543,6 @@ class ConversationalBISAssistant:
                         logger.debug(f"Rejecting irrelevant evidence chunk {c.chunk_id} ({code}) for product '{prod}'")
                 else:
                     if is_query_match or is_std_match:
-                        validated.append(c)
-                    else:
                         validated.append(c)
             else:
                 if not prod or prod in (c.standard_title.lower() + " " + c.content.lower()):

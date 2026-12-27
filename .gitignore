@@ -34,3 +34,12 @@ backend/.env.*
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Runtime storage, backups, and archives
+*.sqlite3
+*.zip
+*.pre-strix*
+Bis_model3/backend/storage/pre_pg_migration_backup_*/
+Bis_model3/backend/storage/stage2_13_cutover_backup_*/
+Bis_model3/backend/storage/applicant_uploads/
+Bis_model3/backend/storage/password_reset_tokens.json

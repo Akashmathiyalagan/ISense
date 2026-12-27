@@ -1,4 +1,11 @@
-export type UserRole = 'Manufacturer' | 'Importer' | 'Brand Owner' | 'MSME' | 'Other';
+export type UserRole =
+  | 'Manufacturer'
+  | 'Importer'
+  | 'Brand Owner'
+  | 'MSME'
+  | 'Admin'
+  | 'Reviewer'
+  | 'Other';
 
 export interface User {
   id: string;
@@ -6,6 +13,7 @@ export interface User {
   email: string;
   phone?: string;
   userType: UserRole;
+  role?: string;
   organisation?: string;
   createdAt?: string;
 }

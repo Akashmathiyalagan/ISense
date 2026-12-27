@@ -1,17 +1,31 @@
 import React, { useState, useRef, DragEvent } from 'react';
-import { UploadCloud, FileText, CheckCircle, AlertCircle, X } from 'lucide-react';
+import { UploadCloud, FileText, AlertCircle, AlertTriangle, X } from 'lucide-react';
 import { Button } from '../common/Button';
-import { ProgressBar } from '../common/ProgressBar';
+import { handleApiError } from '../../services/api';
+
+function getDocumentSuitabilityWarning(fileName: string, category: string): string | null {
+  const name = (fileName || '').toLowerCase();
+  const cat = (category || '').toLowerCase();
+  const regulatoryCats = ['product specification', 'test report', 'manufacturer certificate', 'quality manual', 'legal mandate'];
+  if (!regulatoryCats.includes(cat)) return null;
+
+  if (/(?:^|[^a-z0-9])(resume|cv|curriculum[_ -]?vitae|biodata|bio)(?:[^a-z0-9]|$)/i.test(name)) {
+    return `Filename "${fileName}" suggests a personal resume/CV rather than a ${category}. Verify you selected the correct compliance document before uploading.`;
+  }
+  if (/(?:^|[^a-z0-9])(selfie|profile[_ -]?pic|wallpaper|meme|ticket|boarding)(?:[^a-z0-9]|$)/i.test(name)) {
+    return `Filename "${fileName}" does not appear to match ${category}. Verify you selected the correct document.`;
+  }
+  return null;
+}
 
 interface DocumentUploadProps {
   applicationId: string;
-  onUploadSuccess: (file: File, category: string) => void;
+  onUploadSuccess: (file: File, category: string) => Promise<void>;
   onCancel?: () => void;
   initialCategory?: string;
 }
 
 export const DocumentUpload: React.FC<DocumentUploadProps> = ({
-  applicationId,
   onUploadSuccess,
   onCancel,
   initialCategory = 'Product Specification',
@@ -19,7 +33,6 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [category, setCategory] = useState<string>(initialCategory);
   const [isDragging, setIsDragging] = useState<boolean>(false);
-  const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -76,27 +89,21 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
     setSelectedFile(file);
   };
 
-  const handleStartUpload = () => {
-    if (!selectedFile) return;
+const handleStartUpload = async () => {
+  if (!selectedFile || isUploading) return;
 
-    setIsUploading(true);
-    setUploadProgress(10);
+  setIsUploading(true);
+  setUploadError(null);
 
-    const interval = setInterval(() => {
-      setUploadProgress((prev) => {
-        if (prev >= 95) {
-          clearInterval(interval);
-          setTimeout(() => {
-            setIsUploading(false);
-            onUploadSuccess(selectedFile, category);
-          }, 300);
-          return 100;
-        }
-        return prev + 25;
-      });
-    }, 200);
-  };
-
+  try {
+    await onUploadSuccess(selectedFile, category);
+  } catch (error) {
+    setUploadError(handleApiError(error));
+  } finally {
+    setIsUploading(false);
+  }
+};
+  const suitabilityWarning = selectedFile ? getDocumentSuitabilityWarning(selectedFile.name, category) : null;
   return (
     <div className="space-y-4">
       {/* Category selector */}
@@ -116,6 +123,15 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           ))}
         </select>
       </div>
+
+      {suitabilityWarning && (
+        <div role="alert" className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <strong>Document Suitability Warning:</strong> {suitabilityWarning}
+          </div>
+        </div>
+      )}
 
       {/* Drag & Drop Area */}
       <div
@@ -186,15 +202,6 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         </div>
       )}
 
-      {isUploading && (
-        <div className="space-y-1.5">
-          <div className="flex justify-between text-xs text-slate-600 font-medium">
-            <span>Uploading &amp; checking document metadata...</span>
-            <span>{uploadProgress}%</span>
-          </div>
-          <ProgressBar progress={uploadProgress} size="sm" />
-        </div>
-      )}
 
       {/* Compliance / Scope Disclaimer */}
       <p className="text-[11px] text-slate-500 bg-slate-100/70 p-2.5 rounded-lg border border-slate-200/80 leading-relaxed">
@@ -216,8 +223,8 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           isLoading={isUploading}
           onClick={handleStartUpload}
         >
-          Upload &amp; Analyze
-        </Button>
+         {isUploading ? 'Uploading...' : 'Upload & Analyze'}   
+      </Button>
       </div>
     </div>
   );

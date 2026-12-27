@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { User, UserRole } from '../types/user';
+import { User } from '../types/user';
 import { authApi, LoginPayload, RegisterPayload } from '../services/authApi';
-import { mockUser } from '../data/mockData';
+import { notificationApi } from '../services/notificationApi';
+import { ttlCache } from '../utils/cache';
 
 interface AuthContextType {
   currentUser: User | null;
@@ -10,7 +11,9 @@ interface AuthContextType {
   authError: string | null;
   login: (credentials: LoginPayload) => Promise<boolean>;
   register: (payload: RegisterPayload) => Promise<boolean>;
-  logout: () => void;
+  completeVerifiedSession: (user: User, token: string) => void;
+  deleteAccount: (password: string, confirmation: string) => Promise<void>;
+  logout: () => Promise<void>;
   updateProfile: (updatedData: Partial<User>) => void;
 }
 
@@ -22,38 +25,68 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
-    // Check local storage for persistent session
+    let active = true;
+
     const checkAuth = async () => {
+      const storedToken = localStorage.getItem('isense_auth_token');
+
+      if (!storedToken) {
+        if (active) {
+          setCurrentUser(null);
+          setIsLoading(false);
+        }
+        return;
+      }
+
       try {
-        const storedToken = localStorage.getItem('isense_auth_token');
-        const storedUser = localStorage.getItem('isense_user');
-        
-        if (storedToken && storedUser) {
-          setCurrentUser(JSON.parse(storedUser));
+        const user = await authApi.getCurrentUser();
+
+        if (!active) return;
+
+        if (user) {
+          setCurrentUser(user);
+          localStorage.setItem('isense_user', JSON.stringify(user));
         } else {
-          // If no stored token, user is unauthenticated
+          localStorage.removeItem('isense_auth_token');
+          localStorage.removeItem('isense_user');
           setCurrentUser(null);
         }
-      } catch {
+      } catch (error) {
+        if (!active) return;
+
         setCurrentUser(null);
+        setAuthError('Unable to validate your session. Please try again.');
       } finally {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       }
     };
 
     checkAuth();
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   const login = async (credentials: LoginPayload): Promise<boolean> => {
     setIsLoading(true);
     setAuthError(null);
+
     try {
       const response = await authApi.login(credentials);
+
+      if (!response.token || !response.user) {
+        throw new Error('Invalid authentication response from server.');
+      }
+
+      ttlCache.clear();
       localStorage.setItem('isense_auth_token', response.token);
       localStorage.setItem('isense_user', JSON.stringify(response.user));
       setCurrentUser(response.user);
+
       return true;
     } catch (err: any) {
+      setCurrentUser(null);
       setAuthError(err.message || 'Authentication failed');
       return false;
     } finally {
@@ -64,13 +97,22 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const register = async (payload: RegisterPayload): Promise<boolean> => {
     setIsLoading(true);
     setAuthError(null);
+
     try {
       const response = await authApi.register(payload);
+
+      if (!response.token || !response.user) {
+        throw new Error('Invalid registration response from server.');
+      }
+
+      ttlCache.clear();
       localStorage.setItem('isense_auth_token', response.token);
       localStorage.setItem('isense_user', JSON.stringify(response.user));
       setCurrentUser(response.user);
+
       return true;
     } catch (err: any) {
+      setCurrentUser(null);
       setAuthError(err.message || 'Registration failed');
       return false;
     } finally {
@@ -78,15 +120,49 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
-  const logout = () => {
+  const completeVerifiedSession = (user: User, token: string): void => {
+    ttlCache.clear();
+    localStorage.setItem('isense_auth_token', token);
+    localStorage.setItem('isense_user', JSON.stringify(user));
+    setCurrentUser(user);
+    setAuthError(null);
+  };
+
+  const deleteAccount = async (password: string, confirmation: string): Promise<void> => {
+    await authApi.deleteAccount(password, confirmation);
+    ttlCache.clear();
     localStorage.removeItem('isense_auth_token');
     localStorage.removeItem('isense_user');
+    try {
+      sessionStorage.clear();
+      sessionStorage.setItem('isense_account_deleted', '1');
+    } catch {
+      // ignore storage errors
+    }
     setCurrentUser(null);
+    setAuthError(null);
+  };
+
+  const logout = async (): Promise<void> => {
+    try {
+      await notificationApi.removePushSubscription();
+    } catch {
+      // Best-effort cleanup of Web Push subscription on logout
+    }
+    await authApi.logout();
+    ttlCache.clear();
+
+    localStorage.removeItem('isense_auth_token');
+    localStorage.removeItem('isense_user');
+
+    setCurrentUser(null);
+    setAuthError(null);
   };
 
   const updateProfile = (updatedData: Partial<User>) => {
     if (currentUser) {
       const updated = { ...currentUser, ...updatedData };
+
       setCurrentUser(updated);
       localStorage.setItem('isense_user', JSON.stringify(updated));
     }
@@ -101,6 +177,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         authError,
         login,
         register,
+        completeVerifiedSession,
+        deleteAccount,
         logout,
         updateProfile,
       }}
@@ -112,8 +190,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
 export const useAuth = (): AuthContextType => {
   const context = useContext(AuthContext);
+
   if (!context) {
     throw new Error('useAuth must be used within an AuthProvider');
   }
+
   return context;
 };

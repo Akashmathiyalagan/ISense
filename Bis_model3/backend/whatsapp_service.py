@@ -121,7 +121,12 @@ class DurableMessageStore:
     Persists processed message IDs to disk with timestamps and automatic TTL cleanup.
     """
     def __init__(self, filepath: Optional[str] = None):
-        if filepath is None:
+        configured_file = os.getenv("ISENSE_WHATSAPP_MESSAGES_FILE")
+
+        if filepath is None and configured_file:
+            self.filepath = os.path.abspath(configured_file)
+            os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
+        elif filepath is None:
             base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             storage_dir = os.path.join(base_dir, "storage")
             os.makedirs(storage_dir, exist_ok=True)
@@ -298,6 +303,9 @@ class WhatsAppClient:
     def __init__(self, config: Optional[WhatsAppConfig] = None):
         self.config = config or WhatsAppConfig.from_env()
 
+    def is_configured(self) -> bool:
+        return self.config.is_configured()
+
     @property
     def messages_endpoint(self) -> str:
         return f"https://graph.facebook.com/{self.config.graph_api_version}/{self.config.phone_number_id}/messages"
@@ -340,8 +348,10 @@ class WhatsAppClient:
 
                 if response.status_code == 200:
                     resp_data = response.json()
-                    logger.info(f"WhatsApp message dispatched to {recipient_wa_id}. Meta response: {resp_data}")
-                    return {"success": True, "meta": resp_data}
+                    masked_id = f"***{recipient_wa_id[-4:]}" if len(recipient_wa_id) >= 4 else "***"
+                    msg_id = (resp_data.get("messages") or [{}])[0].get("id")
+                    logger.info(f"WhatsApp message accepted by Meta for {masked_id}. message_id={msg_id}")
+                    return {"success": True, "meta": resp_data, "message_id": msg_id}
 
                 # Handle Meta API errors without logging authorization header
                 error_data = {}
@@ -360,7 +370,8 @@ class WhatsAppClient:
                 }
 
         except httpx.TimeoutException:
-            logger.error(f"Timeout while dispatching WhatsApp message to {recipient_wa_id}")
+            masked_id = f"***{recipient_wa_id[-4:]}" if len(recipient_wa_id) >= 4 else "***"
+            logger.error(f"Timeout while dispatching WhatsApp message to {masked_id}")
             return {"success": False, "error": "Request to Meta Cloud API timed out."}
         except httpx.RequestError as e:
             logger.error(f"Network error while connecting to Meta WhatsApp API: {type(e).__name__}")
@@ -538,6 +549,116 @@ class WhatsAppClient:
                 await asyncio.sleep(0.4)
 
         return results
+
+    async def send_template_message(
+        self,
+        recipient_wa_id: str,
+        body_params: List[str],
+        template_name: Optional[str] = None,
+        language_code: str = "en",
+    ) -> Dict[str, Any]:
+        """
+        Send an approved WhatsApp Business utility/notification template message via Meta Cloud API.
+        Returns structured outcome without leaking access tokens or sensitive payloads.
+        """
+        resolved_template = (template_name or os.getenv("WHATSAPP_NOTIFY_TEMPLATE_NAME", "")).strip()
+        if not self.is_configured():
+            return {
+                "success": False,
+                "not_configured": True,
+                "response_category": "NOT_CONFIGURED",
+                "failure_category": "NOT_CONFIGURED",
+                "error": "WhatsApp Cloud API credentials are not configured.",
+            }
+        if not resolved_template:
+            return {
+                "success": False,
+                "not_configured": True,
+                "response_category": "TEMPLATE_NOT_CONFIGURED",
+                "failure_category": "NOT_CONFIGURED",
+                "error": "WHATSAPP_NOTIFY_TEMPLATE_NAME is not configured.",
+            }
+
+        clean_recipient = "".join(ch for ch in str(recipient_wa_id or "") if ch.isdigit())
+        if len(clean_recipient) < 8:
+            return {
+                "success": False,
+                "permanent": True,
+                "response_category": "INVALID_RECIPIENT",
+                "failure_category": "INVALID_RECIPIENT",
+                "error": "Invalid WhatsApp recipient number.",
+            }
+
+        components = []
+        if body_params:
+            components.append({
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": " ".join(str(p or "").split())[:200] or "-"}
+                    for p in body_params[:5]
+                ],
+            })
+
+        payload: Dict[str, Any] = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": clean_recipient,
+            "type": "template",
+            "template": {
+                "name": resolved_template,
+                "language": {"code": language_code or "en"},
+            },
+        }
+        if components:
+            payload["template"]["components"] = components
+
+        headers = {
+            "Authorization": f"Bearer {self.config.access_token}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.post(self.messages_endpoint, headers=headers, json=payload)
+            if response.status_code in (200, 201):
+                body = response.json()
+                messages = body.get("messages") or []
+                message_id = messages[0].get("id") if messages and isinstance(messages[0], dict) else None
+                return {
+                    "success": True,
+                    "message_id": message_id,
+                    "response_category": "META_ACCEPTED",
+                }
+            try:
+                err = response.json().get("error", {})
+                err_code = err.get("code")
+                detail = f"Meta rejected template message (HTTP {response.status_code}, code {err_code or 'unknown'})."
+            except Exception:
+                err_code = None
+                detail = f"Meta rejected template message (HTTP {response.status_code})."
+            permanent = response.status_code in (400, 401, 403, 404) and err_code not in (130429, 131016)
+            return {
+                "success": False,
+                "permanent": permanent,
+                "response_category": f"META_HTTP_{response.status_code}",
+                "failure_category": "PERMANENT_PROVIDER_ERROR" if permanent else "TRANSIENT_PROVIDER_ERROR",
+                "error": detail,
+            }
+        except httpx.TimeoutException:
+            return {
+                "success": False,
+                "permanent": False,
+                "response_category": "TIMEOUT",
+                "failure_category": "TRANSIENT_NETWORK_ERROR",
+                "error": "WhatsApp template send timed out.",
+            }
+        except httpx.RequestError as exc:
+            return {
+                "success": False,
+                "permanent": False,
+                "response_category": "NETWORK_ERROR",
+                "failure_category": "TRANSIENT_NETWORK_ERROR",
+                "error": f"Network error while sending WhatsApp template ({type(exc).__name__}).",
+            }
 
 
 # Global instances

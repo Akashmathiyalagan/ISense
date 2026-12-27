@@ -1,49 +1,132 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Check,
   ArrowRight,
   ArrowLeft,
   Sparkles,
-  ShieldCheck,
   AlertCircle,
   FileText,
   UploadCloud,
   CheckCircle2,
   Clock,
-  Layers,
-  ChevronDown,
+  Trash2,
 } from 'lucide-react';
 import { useApplications } from '../hooks/useApplications';
+import { ProductAutocompleteInput, ProductSuggestion } from '../components/common/ProductAutocompleteInput';
+import {
+  AIResearchStep,
+  AssessmentResult,
+  QuestionnaireSchema,
+} from '../components/assessment/AIResearchStep';
 import { PageHeader } from '../components/layout/PageHeader';
 import { Button } from '../components/common/Button';
 import { ProgressBar } from '../components/common/ProgressBar';
+import { apiClient, handleApiError } from '../services/api';
 import {
   detectProductStandard,
-  BIS_STANDARDS_CATALOG,
   DetectedStandard,
 } from '../utils/bisMatcher';
+
+const DRAFT_STORAGE_KEY = 'isense_new_app_draft_v1';
+
+interface AttachedFileItem {
+  id: string;
+  requirementTitle: string;
+  file: File;
+  sizeLabel: string;
+}
+
+interface DynamicRequirementItem {
+  title: string;
+  description: string;
+  source: string;
+  classification: 'Mandatory' | 'Conditional';
+}
 
 export const NewApplication: React.FC = () => {
   const navigate = useNavigate();
   const { createApplication } = useApplications();
 
-  const [currentStep, setCurrentStep] = useState<number>(1);
-  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const savedDraft = useMemo(() => {
+    try {
+      const raw = sessionStorage.getItem(DRAFT_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }, []);
 
-  // Form State
+  const [currentStep, setCurrentStep] = useState<number>(savedDraft?.currentStep || 1);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [submitError, setSubmitError] = useState<string>('');
+
+  // Unified Form & Assessment State — never pre-fill user's organisation as manufacturer or default to Solar
   const [formData, setFormData] = useState({
-    productName: '',
-    productCategory: 'Solar & Renewable Equipment',
-    manufacturer: 'Lumen Systems Pvt Ltd',
-    countryOfOrigin: 'India',
-    description: '',
+    productName: savedDraft?.formData?.productName || '',
+    productCategory: savedDraft?.formData?.productCategory || '',
+    manufacturer: savedDraft?.formData?.manufacturer || '',
+    countryOfOrigin: savedDraft?.formData?.countryOfOrigin || '',
+    description: savedDraft?.formData?.description || '',
   });
 
   const [detectedStandard, setDetectedStandard] = useState<DetectedStandard>(() =>
-    detectProductStandard('', 'Solar & Renewable Equipment')
+    savedDraft?.detectedStandard || detectProductStandard('', '')
   );
+  const [selectedSuggestion, setSelectedSuggestion] = useState<ProductSuggestion | null>(
+    savedDraft?.selectedSuggestion || null
+  );
+  const [autoFilledFields, setAutoFilledFields] = useState<Record<string, string>>({});
+  const [manuallyEditedFields, setManuallyEditedFields] = useState<Set<string>>(new Set());
+
+  // Unified Step 2 RAG & Gemini Assessment State
+  const [schema, setSchema] = useState<QuestionnaireSchema | null>(savedDraft?.schema || null);
+  const [answers, setAnswers] = useState<Record<string, string | string[]>>(savedDraft?.answers || {});
+  const [assessmentResult, setAssessmentResult] = useState<AssessmentResult | null>(
+    savedDraft?.assessmentResult || null
+  );
+  const [conversationId, setConversationId] = useState<string>(savedDraft?.conversationId || '');
+
+  // Step 4 Attached Files State (in-memory File objects; metadata persisted per session)
+  const [attachedFiles, setAttachedFiles] = useState<AttachedFileItem[]>([]);
+  const [uploadError, setUploadError] = useState<string>('');
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        DRAFT_STORAGE_KEY,
+        JSON.stringify({
+          currentStep,
+          formData,
+          detectedStandard,
+          selectedSuggestion,
+          schema,
+          answers,
+          assessmentResult,
+          conversationId,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    currentStep,
+    formData,
+    detectedStandard,
+    selectedSuggestion,
+    schema,
+    answers,
+    assessmentResult,
+    conversationId,
+  ]);
+
+  const invalidateAnalysisState = () => {
+    setSchema(null);
+    setAnswers({});
+    setAssessmentResult(null);
+    setConversationId('');
+    setAttachedFiles([]);
+  };
 
   const categories = [
     'Solar & Renewable Equipment',
@@ -61,28 +144,145 @@ export const NewApplication: React.FC = () => {
   ];
 
   const handleNextStep1 = () => {
-    if (!formData.productName.trim()) return;
-    setIsAnalyzing(true);
+    if (!formData.productName.trim() || !formData.productCategory.trim()) return;
     setCurrentStep(2);
-
-    // Intelligently detect applicable standard
-    const matched = detectProductStandard(formData.productName, formData.productCategory);
-    setDetectedStandard(matched);
-
-    setTimeout(() => {
-      setIsAnalyzing(false);
-    }, 900);
   };
 
-  const handleSelectCustomStandard = (stdCode: string) => {
-    const found = BIS_STANDARDS_CATALOG.find((s) => s.standardCode === stdCode);
-    if (found) {
-      setDetectedStandard(found);
+  const handleManualFieldChange = (
+    field: 'productCategory' | 'manufacturer' | 'countryOfOrigin' | 'description',
+    value: string
+  ) => {
+    setFormData((prev) => ({ ...prev, [field]: value }));
+    setManuallyEditedFields((prev) => new Set(prev).add(field));
+    setAutoFilledFields((prev) => {
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+    if (field === 'productCategory') {
+      setDetectedStandard(detectProductStandard(formData.productName, value));
     }
+  };
+
+  const handleSelectSuggestion = (item: ProductSuggestion) => {
+    const isReplacement = Boolean(selectedSuggestion && selectedSuggestion.id !== item.id);
+    const edited = isReplacement ? new Set<string>() : manuallyEditedFields;
+    if (isReplacement) {
+      setManuallyEditedFields(new Set());
+    }
+    setSelectedSuggestion(item);
+
+    const nextAuto: Record<string, string> = {};
+    const categoryAliasMap: Record<string, string> = {
+      'Information Technology Equipment': 'Electronics & IT Products',
+      'Lighting & Luminaires': 'Lighting & Electrotechnical',
+      'Electronics & Lighting': 'Lighting & Electrotechnical',
+      'Solar & Renewable Energy': 'Solar & Renewable Equipment',
+      'Automotive & Personal Protective Equipment': 'Automotive & Road Safety',
+      'Automotive Electronics & Accessories': 'Automotive & Road Safety',
+      'Hobby & Scale Models': 'Other / Unspecified',
+    };
+    const normalizedCat = categoryAliasMap[item.category] || item.category;
+    const mappedCategory = categories.includes(normalizedCat) ? normalizedCat : '';
+
+    setFormData((prev) => {
+      const next = { ...prev, productName: item.productName };
+      if (!edited.has('productCategory')) {
+        next.productCategory = mappedCategory;
+        if (mappedCategory) {
+          nextAuto.productCategory = item.fieldProvenance?.category || (item.isVerified ? 'verified' : 'ai_suggestion');
+        }
+      }
+      if (!edited.has('manufacturer')) {
+        next.manufacturer = item.manufacturer || '';
+        if (item.manufacturer) nextAuto.manufacturer = 'verified';
+      }
+      if (!edited.has('countryOfOrigin')) {
+        next.countryOfOrigin = item.countryOfOrigin || '';
+        if (item.countryOfOrigin) nextAuto.countryOfOrigin = 'verified';
+      }
+      if (!edited.has('description')) {
+        next.description = item.description || '';
+        if (item.description) {
+          nextAuto.description = item.fieldProvenance?.description || (item.isVerified ? 'verified' : 'ai_suggestion');
+        }
+      }
+      return next;
+    });
+
+    setAutoFilledFields(nextAuto);
+    setDetectedStandard(detectProductStandard(item.productName, mappedCategory || formData.productCategory));
+    if (isReplacement || !schema || schema.product.toLowerCase() !== item.productName.toLowerCase()) {
+      invalidateAnalysisState();
+    }
+  };
+
+  // Dynamic requirements generated from confirmed product & applicable regulatory standard
+  const dynamicRequirements = useMemo<DynamicRequirementItem[]>(() => {
+    const stdLabel =
+      detectedStandard.standardCode !== 'Under Determination'
+        ? detectedStandard.standardCode
+        : 'BIS Conformity Assessment Guidelines';
+    const items: DynamicRequirementItem[] = [
+      {
+        title: 'Product Technical Data Sheet',
+        description: `Operating ratings, schematics, and technical specifications for ${formData.productName || 'the product'}.`,
+        source: stdLabel,
+        classification: 'Mandatory',
+      },
+      {
+        title: 'Manufacturer Incorporation & License',
+        description: 'Valid industrial license, GSTIN, and manufacturing site address proof.',
+        source: 'BIS Conformity Assessment Regulations',
+        classification: 'Mandatory',
+      },
+    ];
+    detectedStandard.checklist.forEach((chk) => {
+      if (chk === 'Product Technical Data Sheet' || chk === 'Manufacturer Incorporation & License') return;
+      items.push({
+        title: chk,
+        description: `Required conformity evidence under ${stdLabel}.`,
+        source: stdLabel,
+        classification:
+          detectedStandard.standardCode === 'Under Determination' ? 'Conditional' : 'Mandatory',
+      });
+    });
+    return items;
+  }, [detectedStandard, formData.productName]);
+
+  const handleAttachFile = (file: File, requirementTitle: string) => {
+    setUploadError('');
+    if (file.size === 0) {
+      setUploadError('Empty (0-byte) files cannot be uploaded.');
+      return;
+    }
+    if (file.size > 50 * 1024 * 1024) {
+      setUploadError('File exceeds the 50 MB upload limit.');
+      return;
+    }
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (!['pdf', 'doc', 'docx', 'png', 'jpg', 'jpeg', 'mp4'].includes(ext)) {
+      setUploadError(`Unsupported file type ".${ext}". Use PDF, DOCX, PNG, JPG, or MP4.`);
+      return;
+    }
+    const sizeLabel =
+      file.size >= 1024 * 1024
+        ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+    setAttachedFiles((prev) => [
+      ...prev.filter((f) => f.requirementTitle !== requirementTitle),
+      {
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        requirementTitle,
+        file,
+        sizeLabel,
+      },
+    ]);
   };
 
   const handleFinalSubmit = async () => {
     setIsSubmitting(true);
+    setSubmitError('');
     try {
       const created = await createApplication({
         productName: formData.productName,
@@ -93,17 +293,30 @@ export const NewApplication: React.FC = () => {
         standardCode: detectedStandard.standardCode,
         standardTitle: detectedStandard.standardTitle,
       });
+
+      // Upload any Step 4 attached files to the newly created application
+      for (const att of attachedFiles) {
+        const fd = new FormData();
+        fd.append('file', att.file);
+        fd.append('applicationId', created.id);
+        fd.append('category', att.requirementTitle);
+        await apiClient.post('/api/documents/upload', fd, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+      }
+
+      sessionStorage.removeItem(DRAFT_STORAGE_KEY);
       setIsSubmitting(false);
       navigate(`/applications/${created.id}`);
-    } catch {
+    } catch (err) {
       setIsSubmitting(false);
-      navigate('/applications');
+      setSubmitError(handleApiError(err));
     }
   };
 
   const steps = [
     { num: 1, title: 'Product Info' },
-    { num: 2, title: 'Analysis' },
+    { num: 2, title: 'AI Research & BIS Analysis' },
     { num: 3, title: 'Requirements' },
     { num: 4, title: 'Documents' },
     { num: 5, title: 'Review & Confirm' },
@@ -165,35 +378,57 @@ export const NewApplication: React.FC = () => {
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                 Product Name / Model Designation *
               </label>
-              <input
-                type="text"
-                required
+              <ProductAutocompleteInput
                 value={formData.productName}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setFormData({ ...formData, productName: val });
-                  if (val.trim()) {
-                    setDetectedStandard(detectProductStandard(val, formData.productCategory));
+                onChange={(val) => {
+                  setSelectedSuggestion(null);
+                  const nextCat = !manuallyEditedFields.has('productCategory') && autoFilledFields.productCategory
+                    ? ''
+                    : formData.productCategory;
+                  const nextDesc = !manuallyEditedFields.has('description') && autoFilledFields.description
+                    ? ''
+                    : formData.description;
+                  setFormData((prev) => ({
+                    ...prev,
+                    productName: val,
+                    productCategory: nextCat,
+                    description: nextDesc,
+                  }));
+                  if (!manuallyEditedFields.has('productCategory') && autoFilledFields.productCategory) {
+                    setAutoFilledFields((prev) => {
+                      const copy = { ...prev };
+                      delete copy.productCategory;
+                      delete copy.description;
+                      return copy;
+                    });
                   }
+                  setDetectedStandard(detectProductStandard(val, nextCat));
+                  invalidateAnalysisState();
                 }}
-                placeholder="e.g. Smart Solar Inverter 5kW, BLDC Ceiling Fan 1200mm, 5G Smartphone"
-                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                onSelectSuggestion={handleSelectSuggestion}
+                placeholder="e.g. Laptop, LED Bulb, Mobile Phone, Solar Inverter, Electric Fan"
+                required
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Product Category *
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Product Category *
+                </label>
+                {autoFilledFields.productCategory && (
+                  <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 border border-blue-200">
+                    {autoFilledFields.productCategory === 'ai_suggestion' ? 'AI suggestion' : 'Auto-filled'}
+                  </span>
+                )}
+              </div>
               <select
+                required
                 value={formData.productCategory}
-                onChange={(e) => {
-                  const cat = e.target.value;
-                  setFormData({ ...formData, productCategory: cat });
-                  setDetectedStandard(detectProductStandard(formData.productName, cat));
-                }}
+                onChange={(e) => handleManualFieldChange('productCategory', e.target.value)}
                 className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
+                <option value="">Select product category...</option>
                 {categories.map((c) => (
                   <option key={c} value={c}>
                     {c}
@@ -203,40 +438,69 @@ export const NewApplication: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Country of Origin *
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Country of Origin *
+                </label>
+                {!formData.countryOfOrigin ? (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 border border-amber-200">
+                    Requires user input
+                  </span>
+                ) : autoFilledFields.countryOfOrigin ? (
+                  <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 border border-emerald-200">
+                    Verified
+                  </span>
+                ) : null}
+              </div>
               <input
                 type="text"
                 required
                 value={formData.countryOfOrigin}
-                onChange={(e) => setFormData({ ...formData, countryOfOrigin: e.target.value })}
+                onChange={(e) => handleManualFieldChange('countryOfOrigin', e.target.value)}
                 placeholder="e.g. India, Japan, Germany"
                 className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Manufacturer / Brand Organization
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Manufacturer / Brand Organization
+                </label>
+                {!formData.manufacturer ? (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 border border-amber-200">
+                    Requires user input
+                  </span>
+                ) : autoFilledFields.manufacturer ? (
+                  <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 border border-emerald-200">
+                    Verified
+                  </span>
+                ) : null}
+              </div>
               <input
                 type="text"
                 value={formData.manufacturer}
-                onChange={(e) => setFormData({ ...formData, manufacturer: e.target.value })}
-                placeholder="Company Name"
+                onChange={(e) => handleManualFieldChange('manufacturer', e.target.value)}
+                placeholder="Enter verified manufacturer or brand name"
                 className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Technical Description &amp; Specifications
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Technical Description &amp; Specifications
+                </label>
+                {autoFilledFields.description && (
+                  <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 border border-blue-200">
+                    {autoFilledFields.description === 'ai_suggestion' ? 'AI suggestion (provisional)' : 'Auto-filled'}
+                  </span>
+                )}
+              </div>
               <textarea
                 rows={3}
                 value={formData.description}
-                onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                onChange={(e) => handleManualFieldChange('description', e.target.value)}
                 placeholder="Brief technical description, rated voltages, operational wattages, casing materials, or intended applications..."
                 className="w-full bg-white border border-slate-300 rounded-lg p-3 text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
@@ -262,107 +526,38 @@ export const NewApplication: React.FC = () => {
             <Button
               variant="primary"
               onClick={handleNextStep1}
-              disabled={!formData.productName.trim()}
+              disabled={!formData.productName.trim() || !formData.productCategory.trim()}
               icon={<ArrowRight className="w-4 h-4" />}
               iconPosition="right"
             >
-              Analyse Applicable Standard
+              Proceed to AI Research &amp; Analysis
             </Button>
           </div>
         </div>
       )}
 
-      {/* STEP 2: Product Analysis */}
+      {/* STEP 2: AI Research & BIS Analysis (Integrated Product Assessment) */}
       {currentStep === 2 && (
-        <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-xs space-y-5">
-          <div className="border-b border-slate-100 pb-3">
-            <h3 className="text-base font-semibold text-slate-900">Step 2: BIS Standard Identification</h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Automated standard matching grounded in official Bureau of Indian Standards regulatory schedules.
-            </p>
-          </div>
-
-          {isAnalyzing ? (
-            <div className="py-12 flex flex-col items-center justify-center text-center">
-              <Sparkles className="w-10 h-10 text-blue-600 animate-spin mb-3" />
-              <h4 className="text-base font-semibold text-slate-900">ISense is analysing "{formData.productName}"...</h4>
-              <p className="text-xs text-slate-500 mt-1 max-w-sm">
-                Querying BIS Electrotechnical, IT &amp; Mechanical Division repositories for product-specific safety standards.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="p-4 rounded-xl bg-blue-50 border border-blue-200">
-                <div className="flex items-center gap-2 text-xs font-semibold text-blue-800 mb-1">
-                  <ShieldCheck className="w-4 h-4 text-blue-600" />
-                  <span>Potentially Relevant BIS Information Identified</span>
-                </div>
-                <h4 className="text-base font-bold text-slate-900 mt-1">
-                  {detectedStandard.standardCode} — {detectedStandard.standardTitle}
-                </h4>
-                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                  Based on your product designation <strong>"{formData.productName}"</strong>, this standard governs safety, performance, and certification prerequisites.
-                </p>
-                <div className="mt-2.5 p-2.5 bg-white/80 rounded-lg text-xs text-slate-700 border border-blue-100">
-                  <strong>Technical Scope:</strong> {detectedStandard.scopeSummary}
-                </div>
-              </div>
-
-              {/* Standard Selector / Override */}
-              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-700">Need to select a different standard?</span>
-                  <span className="text-[11px] text-slate-400">Custom selection available</span>
-                </div>
-                <select
-                  value={detectedStandard.standardCode}
-                  onChange={(e) => handleSelectCustomStandard(e.target.value)}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                >
-                  {BIS_STANDARDS_CATALOG.map((std) => (
-                    <option key={std.standardCode} value={std.standardCode}>
-                      {std.standardCode} — {std.standardTitle}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Statutory Non-legal Callout */}
-              <div className="p-4 rounded-lg bg-amber-50/70 border border-amber-200/90 text-xs text-amber-900 flex items-start gap-2.5">
-                <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                <div className="leading-relaxed">
-                  <strong>Review Required:</strong> This assessment represents <em>potentially relevant BIS information</em> based on keyword and category heuristics. Official certification decisions and approvals remain solely with the Bureau of Indian Standards.
-                </div>
-              </div>
-
-              <div className="bg-slate-50 p-4 rounded-lg border border-slate-200 text-xs space-y-2">
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Scheme Classification:</span>
-                  <span className="font-semibold text-slate-800">{detectedStandard.scheme}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Governing Division:</span>
-                  <span className="font-semibold text-slate-800">{detectedStandard.division}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Estimated Prerequisite Count:</span>
-                  <span className="font-semibold text-slate-800">
-                    {detectedStandard.checklist.length + 2} Compliance Artifacts
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex justify-between pt-4 border-t border-slate-100">
-                <Button variant="outline" onClick={() => setCurrentStep(1)} icon={<ArrowLeft className="w-4 h-4" />}>
-                  Back
-                </Button>
-                <Button variant="primary" onClick={() => setCurrentStep(3)} icon={<ArrowRight className="w-4 h-4" />} iconPosition="right">
-                  Proceed to Requirements
-                </Button>
-              </div>
-            </div>
-          )}
-        </div>
+        <AIResearchStep
+          productName={formData.productName}
+          productCategory={formData.productCategory}
+          manufacturer={formData.manufacturer}
+          countryOfOrigin={formData.countryOfOrigin}
+          description={formData.description}
+          selectedSuggestion={selectedSuggestion}
+          detectedStandard={detectedStandard}
+          onSelectStandard={setDetectedStandard}
+          schema={schema}
+          onSchemaChange={setSchema}
+          answers={answers}
+          onAnswersChange={setAnswers}
+          assessmentResult={assessmentResult}
+          onAssessmentResultChange={setAssessmentResult}
+          conversationId={conversationId}
+          onConversationIdChange={setConversationId}
+          onBack={() => setCurrentStep(1)}
+          onNext={() => setCurrentStep(3)}
+        />
       )}
 
       {/* STEP 3: Requirements */}
@@ -371,34 +566,61 @@ export const NewApplication: React.FC = () => {
           <div className="border-b border-slate-100 pb-3">
             <h3 className="text-base font-semibold text-slate-900">Step 3: Requirements Checklist</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Preliminary checklist generated for <strong>{detectedStandard.standardCode}</strong>
+              Requirements generated for <strong>{formData.productName}</strong> ({detectedStandard.standardCode}). All documents start as NOT UPLOADED until an actual file is attached.
             </p>
           </div>
 
-          <div className="space-y-3">
-            {[
-              { title: 'Product Technical Data Sheet', desc: 'Operating voltage, wattage, and casing drawings', checked: true },
-              { title: 'Manufacturer Incorporation & Factory License', desc: 'Valid industrial license, GSTIN, and manufacturing site address proof', checked: true },
-              ...detectedStandard.checklist.map((item, idx) => ({
-                title: item,
-                desc: `Mandatory testing verification protocol under ${detectedStandard.standardCode}`,
-                checked: false,
-              })),
-            ].map((item, idx) => (
-              <div key={idx} className="flex items-start gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50/50">
-                <div className="mt-0.5">
-                  {item.checked ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  ) : (
-                    <Clock className="w-4 h-4 text-slate-400" />
-                  )}
+          <div className="space-y-2.5">
+            {dynamicRequirements.map((item, idx) => {
+              const attached = attachedFiles.find((f) => f.requirementTitle === item.title);
+              const uploadStatus = attached ? 'UPLOADED' : 'NOT UPLOADED';
+              return (
+                <div
+                  key={idx}
+                  className="flex flex-wrap items-start justify-between gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50/50"
+                >
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <div className="mt-0.5">
+                      {attached ? (
+                        <CheckCircle2 className="w-4 h-4 text-blue-600" />
+                      ) : (
+                        <Clock className="w-4 h-4 text-slate-400" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs font-semibold text-slate-800">{item.title}</p>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold border ${
+                            item.classification === 'Mandatory'
+                              ? 'bg-slate-100 text-slate-700 border-slate-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {item.classification}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-0.5">{item.description}</p>
+                      <p className="text-[10px] text-slate-400 mt-0.5">Source: {item.source}</p>
+                      {attached && (
+                        <p className="text-[11px] text-blue-700 font-medium mt-1">
+                          Attached: {attached.file.name} ({attached.sizeLabel})
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                      attached
+                        ? 'bg-blue-50 text-blue-700 border-blue-200'
+                        : 'bg-slate-100 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    {uploadStatus}
+                  </span>
                 </div>
-                <div>
-                  <p className="text-xs font-semibold text-slate-800">{item.title}</p>
-                  <p className="text-[11px] text-slate-500">{item.desc}</p>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className="flex justify-between pt-4 border-t border-slate-100">
@@ -412,35 +634,69 @@ export const NewApplication: React.FC = () => {
         </div>
       )}
 
-      {/* STEP 4: Documents Upload Simulation */}
+      {/* STEP 4: Documents Upload */}
       {currentStep === 4 && (
         <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-xs space-y-5">
           <div className="border-b border-slate-100 pb-3">
             <h3 className="text-base font-semibold text-slate-900">Step 4: Upload Required Documents</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Upload preliminary technical files for <strong>{detectedStandard.standardCode}</strong>. You can upload or replace documents anytime from the Document Management page.
+              Attach technical files for <strong>{detectedStandard.standardCode}</strong>. Attached files will be uploaded and persisted when you create the application, or you can upload later from Documents.
             </p>
           </div>
 
-          <div className="border-2 border-dashed border-slate-300 rounded-xl p-8 text-center bg-slate-50/50">
-            <UploadCloud className="w-10 h-10 text-blue-600 mx-auto mb-2" />
-            <h4 className="text-sm font-semibold text-slate-800">Upload Product Technical Dossier</h4>
-            <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-              Attach product specification sheet, test reports, or factory layout diagrams (PDF, DOCX, PNG up to 15MB)
-            </p>
-            <div className="mt-4 flex justify-center gap-2">
-              <label className="cursor-pointer">
-                <span className="py-2 px-4 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors inline-block">
-                  Select Files
-                </span>
-                <input type="file" className="hidden" />
-              </label>
+          {uploadError && (
+            <div role="alert" className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{uploadError}</span>
             </div>
-          </div>
+          )}
 
-          <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800 flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Document upload is optional right now. You can create your application first and upload documents later.</span>
+          <div className="space-y-2.5">
+            {dynamicRequirements.map((req, idx) => {
+              const attached = attachedFiles.find((f) => f.requirementTitle === req.title);
+              return (
+                <div key={idx} className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/50">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-slate-800">{req.title}</p>
+                    <p className="text-[11px] text-slate-500">{req.source} · {req.classification}</p>
+                    {attached && (
+                      <p className="text-[11px] text-blue-700 font-medium mt-1 flex items-center gap-1">
+                        <FileText className="w-3.5 h-3.5" />
+                        {attached.file.name} ({attached.sizeLabel})
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {attached && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAttachedFiles((prev) => prev.filter((f) => f.id !== attached.id))
+                        }
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        title="Remove file"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                    <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                      <UploadCloud className="w-3.5 h-3.5 text-blue-600" />
+                      <span>{attached ? 'Replace File' : 'Select File'}</span>
+                      <input
+                        type="file"
+                        accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.mp4"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleAttachFile(f, req.title);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <div className="flex justify-between pt-4 border-t border-slate-100">
@@ -464,6 +720,13 @@ export const NewApplication: React.FC = () => {
             </p>
           </div>
 
+          {submitError && (
+            <div role="alert" className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{submitError}</span>
+            </div>
+          )}
+
           <div className="bg-slate-50 rounded-xl p-5 border border-slate-200 space-y-3 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -476,11 +739,11 @@ export const NewApplication: React.FC = () => {
               </div>
               <div>
                 <span className="text-slate-400 block">Manufacturer:</span>
-                <span className="font-semibold text-slate-900">{formData.manufacturer}</span>
+                <span className="font-semibold text-slate-900">{formData.manufacturer || 'Not specified'}</span>
               </div>
               <div>
                 <span className="text-slate-400 block">Country of Origin:</span>
-                <span className="font-semibold text-slate-900">{formData.countryOfOrigin}</span>
+                <span className="font-semibold text-slate-900">{formData.countryOfOrigin || 'Not specified'}</span>
               </div>
             </div>
 
@@ -491,6 +754,15 @@ export const NewApplication: React.FC = () => {
                 <div className="text-xs text-blue-900 font-medium">{detectedStandard.standardTitle}</div>
                 <div className="text-[11px] text-blue-600 font-normal">{detectedStandard.scheme}</div>
               </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-slate-500">
+                Requirements generated: <strong className="text-slate-800">{dynamicRequirements.length}</strong>
+              </span>
+              <span className="text-slate-500">
+                Files queued for upload: <strong className="text-slate-800">{attachedFiles.length}</strong>
+              </span>
             </div>
           </div>
 

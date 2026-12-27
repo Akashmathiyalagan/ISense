@@ -1,16 +1,40 @@
+
+
+
+
+
+
+
+
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { MessageCircle, ShieldCheck, ArrowRight, Lock, Mail, AlertCircle } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { MessageCircle, ShieldCheck, ArrowRight, Mail, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { Button } from '../components/common/Button';
+import { PasswordInput } from '../components/common/PasswordInput';
 
 export const Login: React.FC = () => {
-  const [email, setEmail] = useState('rajesh.sharma@lumensystems.in');
-  const [password, setPassword] = useState('Password@123');
+
+
+
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { login } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const [accountDeleted] = useState<boolean>(() => {
+    const hasFlag = searchParams.get('deleted') === '1' || sessionStorage.getItem('isense_account_deleted') === '1';
+    if (hasFlag) {
+      try {
+        sessionStorage.removeItem('isense_account_deleted');
+      } catch {
+        // ignore
+      }
+    }
+    return hasFlag;
+  });
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -21,21 +45,10 @@ export const Login: React.FC = () => {
     if (success) {
       navigate('/dashboard');
     } else {
-      setError('Invalid credentials. Incorrect password was rejected by authentication service.');
+     setError('Login failed. Check your email and password, then try again.');
     }
   };
 
-  const handleWhatsAppLogin = async () => {
-    setError(null);
-    setIsLoading(true);
-    const success = await login({ email: 'whatsapp.user@isense.in', isWhatsAppLogin: true });
-    setIsLoading(false);
-    if (success) {
-      navigate('/dashboard');
-    } else {
-      setError('Failed to initiate WhatsApp session. Please try again.');
-    }
-  };
 
   return (
     <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
@@ -58,11 +71,11 @@ export const Login: React.FC = () => {
         <div className="mb-6">
           <button
             type="button"
-            onClick={handleWhatsAppLogin}
-            className="w-full py-2.5 px-4 rounded-xl border border-emerald-300 bg-emerald-50/80 hover:bg-emerald-100/80 text-emerald-800 text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-2xs"
+            disabled
+            className="w-full py-2.5 px-4 rounded-xl border border-slate-200 bg-slate-100 text-slate-500 text-sm font-semibold flex items-center justify-center gap-2 cursor-not-allowed shadow-2xs"
           >
             <MessageCircle className="w-4 h-4 text-emerald-600" />
-            <span>Continue with WhatsApp Session</span>
+            <span>WhatsApp Login (Temporarily Unavailable)</span>
           </button>
           <div className="relative my-5">
             <div className="absolute inset-0 flex items-center">
@@ -76,6 +89,14 @@ export const Login: React.FC = () => {
 
         {/* Form */}
         <form onSubmit={handleLogin} className="space-y-4">
+          {accountDeleted && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" />
+              <div className="flex-1">
+                Your ISense account has been deleted from active storage and all active sessions have been revoked.
+              </div>
+            </div>
+          )}
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200/90 text-rose-800 text-xs font-medium flex items-start gap-2.5 animate-in fade-in">
               <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
@@ -101,19 +122,17 @@ export const Login: React.FC = () => {
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="block text-xs font-semibold text-slate-700">Password</label>
-              <a href="#" className="text-xs text-blue-600 hover:underline">Forgot password?</a>
+              <Link to="/forgot-password" className="text-xs text-blue-600 hover:underline">Forgot password?</Link>
             </div>
-            <div className="relative">
-              <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full bg-white border border-slate-300 rounded-lg pl-9 pr-3 py-2 text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
-              />
-            </div>
+            <PasswordInput
+              showLeftIcon
+              required
+              autoComplete="current-password"
+              value={password}
+              onChange={setPassword}
+              placeholder="••••••••••••"
+              ariaLabel="Password"
+            />
           </div>
 
           <Button

@@ -73,7 +73,8 @@ def test_unsupported_question_abstains(test_engine):
     )
     assert resp["insufficient_evidence"] is True
     assert resp["confidence"] == 0.0
-    assert len(resp["sources"]) == 0
+    reg_sources = [s for s in resp["sources"] if s.get("verification_status") != "catalogue_metadata_only"]
+    assert len(reg_sources) == 0
     assert "Insufficient Regulatory Evidence" in resp["content"]
 
 def test_citation_verifiability_and_metadata(test_engine):
@@ -83,9 +84,13 @@ def test_citation_verifiability_and_metadata(test_engine):
         "insulation resistance at 500V DC",
         llm_provider_override=mock_llm
     )
+    assert len(resp["sources"]) > 0
     for src in resp["sources"]:
-        assert src["id"].startswith("chk-")
-        assert src["verification_status"] == "verified_official_record"
+        if src["verification_status"] == "catalogue_metadata_only":
+            assert src["id"].startswith("bis-catalogue-")
+        else:
+            assert src["id"].startswith("chk-")
+            assert src["verification_status"] == "verified_official_record"
         assert src["sourceUrl"] != ""
         assert len(src["excerpt"]) > 10
 
@@ -110,7 +115,8 @@ def test_empty_retrieved_context_does_not_produce_false_grounding(test_engine):
         llm_provider_override=mock_llm
     )
     assert resp["insufficient_evidence"] is True
-    assert len(resp["sources"]) == 0
+    reg_sources = [s for s in resp["sources"] if s.get("verification_status") != "catalogue_metadata_only"]
+    assert len(reg_sources) == 0
 
 def test_query_paraphrasing_consistency(test_engine):
     """Consistency test: different wordings for same technical requirement retrieve identical source chunk."""
