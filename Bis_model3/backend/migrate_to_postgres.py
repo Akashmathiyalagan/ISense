@@ -771,6 +771,8 @@ def run_migration(
                 if session.get(RegulatorySource, sid):
                     skip_src += 1
                     continue
+                raw_verif = str(rec.get("verification_status") or "").strip().upper()
+                norm_verif = "VERIFIED" if "VERIFIED" in raw_verif else "PENDING_VERIFICATION"
                 session.add(
                     RegulatorySource(
                         source_id=sid,
@@ -780,7 +782,7 @@ def run_migration(
                         issuing_authority=rec.get("issuing_authority"),
                         standard_or_qco_ref=rec.get("standard_or_qco_ref"),
                         effective_date=rec.get("effective_date"),
-                        verification_status=rec.get("verification_status") or "PENDING_VERIFICATION",
+                        verification_status=norm_verif,
                         status=rec.get("status") or "ACTIVE",
                         active=bool(rec.get("active", True)),
                         version=str(rec.get("version") or "1.0"),
