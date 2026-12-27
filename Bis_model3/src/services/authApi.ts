@@ -18,12 +18,23 @@ export interface RegisterPayload {
 }
 
 const getErrorMessage = (err: any, fallback: string): string => {
-  return (
-    err.response?.data?.detail ||
-    err.response?.data?.message ||
-    err.message ||
-    fallback
-  );
+  if (!err?.response) {
+    return 'Unable to connect to the server. Please check your connection and retry.';
+  }
+  const data = err.response?.data;
+  if (typeof data?.detail === 'string' && data.detail.trim()) {
+    return data.detail;
+  }
+  if (typeof data?.detail?.message === 'string' && data.detail.message.trim()) {
+    return data.detail.message;
+  }
+  if (typeof data?.message === 'string' && data.message.trim()) {
+    return data.message;
+  }
+  if (err.response?.status === 503) {
+    return 'Service temporarily unavailable. Please try again later.';
+  }
+  return err.message || fallback;
 };
 
 export interface RegisterInitiatePayload {
@@ -56,7 +67,10 @@ export const authApi = {
       );
       return response.data;
     } catch (err: any) {
-      throw new Error(getErrorMessage(err, 'Authentication failed'));
+      const enriched: any = new Error(getErrorMessage(err, 'Invalid email or password.'));
+      enriched.status = err?.response?.status;
+      enriched.isNetworkError = !err?.response;
+      throw enriched;
     }
   },
 

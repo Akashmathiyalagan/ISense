@@ -4,12 +4,20 @@ import { authApi, LoginPayload, RegisterPayload } from '../services/authApi';
 import { notificationApi } from '../services/notificationApi';
 import { ttlCache } from '../utils/cache';
 
+export interface LoginResult {
+  ok: boolean;
+  error?: string;
+  status?: number;
+  isNetworkError?: boolean;
+}
+
 interface AuthContextType {
   currentUser: User | null;
   isAuthenticated: boolean;
   isLoading: boolean;
   authError: string | null;
   login: (credentials: LoginPayload) => Promise<boolean>;
+  loginWithStatus: (credentials: LoginPayload) => Promise<LoginResult>;
   register: (payload: RegisterPayload) => Promise<boolean>;
   completeVerifiedSession: (user: User, token: string) => void;
   deleteAccount: (password: string, confirmation: string) => Promise<void>;
@@ -68,7 +76,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   }, []);
 
-  const login = async (credentials: LoginPayload): Promise<boolean> => {
+  const loginWithStatus = async (credentials: LoginPayload): Promise<LoginResult> => {
     setIsLoading(true);
     setAuthError(null);
 
@@ -84,14 +92,25 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       localStorage.setItem('isense_user', JSON.stringify(response.user));
       setCurrentUser(response.user);
 
-      return true;
+      return { ok: true };
     } catch (err: any) {
+      const msg = err?.message || 'Invalid email or password.';
       setCurrentUser(null);
-      setAuthError(err.message || 'Authentication failed');
-      return false;
+      setAuthError(msg);
+      return {
+        ok: false,
+        error: msg,
+        status: err?.status,
+        isNetworkError: Boolean(err?.isNetworkError),
+      };
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const login = async (credentials: LoginPayload): Promise<boolean> => {
+    const res = await loginWithStatus(credentials);
+    return res.ok;
   };
 
   const register = async (payload: RegisterPayload): Promise<boolean> => {
@@ -176,6 +195,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         isLoading,
         authError,
         login,
+        loginWithStatus,
         register,
         completeVerifiedSession,
         deleteAccount,

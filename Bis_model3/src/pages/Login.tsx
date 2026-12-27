@@ -21,7 +21,8 @@ export const Login: React.FC = () => {
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { login } = useAuth();
+  const [needsVerification, setNeedsVerification] = useState(false);
+  const { loginWithStatus } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [accountDeleted] = useState<boolean>(() => {
@@ -38,14 +39,20 @@ export const Login: React.FC = () => {
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLoading) return;
     setError(null);
+    setNeedsVerification(false);
     setIsLoading(true);
-    const success = await login({ email, password });
+    const result = await loginWithStatus({ email: email.trim(), password });
     setIsLoading(false);
-    if (success) {
+    if (result.ok) {
       navigate('/dashboard');
-    } else {
-     setError('Login failed. Check your email and password, then try again.');
+      return;
+    }
+    const msg = result.error || 'Invalid email or password.';
+    setError(msg);
+    if (result.status === 403 && msg.toLowerCase().includes('verification')) {
+      setNeedsVerification(true);
     }
   };
 
@@ -100,7 +107,16 @@ export const Login: React.FC = () => {
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200/90 text-rose-800 text-xs font-medium flex items-start gap-2.5 animate-in fade-in">
               <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
-              <div className="flex-1">{error}</div>
+              <div className="flex-1 space-y-1">
+                <div>{error}</div>
+                {needsVerification && (
+                  <div>
+                    <Link to="/register" className="font-semibold text-blue-700 hover:underline">
+                      Complete registration verification →
+                    </Link>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

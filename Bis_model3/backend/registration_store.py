@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 
 from db.database import get_database_url, get_db
 from db.models import AccountTombstone, OtpChallenge, PendingRegistration, RateLimitEvent
-from security import get_jwt_secret, hash_password
+from security import get_jwt_secret, hash_password, verify_password
 from whatsapp_linking import mask_e164_phone, normalize_e164_phone
 
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
@@ -297,6 +297,53 @@ class RegistrationStore:
             "expiresAt": row["expires_at"],
         }
 
+    def get_pending_by_email(self, raw_email: str) -> Optional[Dict[str, Any]]:
+        """Return active pending registration details (including password_hash) for an email, if any."""
+        try:
+            email = normalize_email(raw_email)
+        except RegistrationError:
+            return None
+        now = time.time()
+        if self._pg_enabled():
+            with get_db() as db:
+                self._expire_stale_pending_pg(db, now)
+                row = (
+                    db.query(PendingRegistration)
+                    .filter(
+                        PendingRegistration.email == email,
+                        PendingRegistration.registration_status == "pending",
+                    )
+                    .first()
+                )
+                if not row:
+                    return None
+                return {
+                    "registration_id": row.registration_id,
+                    "email": row.email,
+                    "password_hash": row.password_hash,
+                    "email_verified": bool(row.email_verified),
+                    "whatsapp_verified": bool(row.whatsapp_verified),
+                }
+        conn = self._connect()
+        try:
+            self._expire_stale_pending(conn, now)
+            row = conn.execute(
+                "SELECT registration_id, email, password_hash, email_verified, whatsapp_verified "
+                "FROM pending_registrations WHERE email = ? AND registration_status = 'pending' LIMIT 1",
+                (email,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "registration_id": row["registration_id"],
+                "email": row["email"],
+                "password_hash": row["password_hash"],
+                "email_verified": bool(row["email_verified"]),
+                "whatsapp_verified": bool(row["whatsapp_verified"]),
+            }
+        finally:
+            conn.close()
+
     def initiate_registration(
         self,
         full_name: str,
@@ -327,7 +374,7 @@ class RegistrationStore:
                 self._expire_stale_pending_pg(db, now)
 
                 dup_email = (
-                    db.query(PendingRegistration.registration_id)
+                    db.query(PendingRegistration)
                     .filter(
                         PendingRegistration.email == email,
                         PendingRegistration.registration_status == "pending",
@@ -335,6 +382,32 @@ class RegistrationStore:
                     .first()
                 )
                 if dup_email:
+                    if verify_password(password, dup_email.password_hash):
+                        if dup_email.normalised_phone_number != e164_phone and (not dup_email.email_verified and not dup_email.whatsapp_verified):
+                            other_phone = (
+                                db.query(PendingRegistration.registration_id)
+                                .filter(
+                                    PendingRegistration.normalised_phone_number == e164_phone,
+                                    PendingRegistration.registration_status == "pending",
+                                    PendingRegistration.registration_id != dup_email.registration_id,
+                                )
+                                .first()
+                            )
+                            if other_phone:
+                                raise RegistrationError(
+                                    "A verification session for this WhatsApp number is already in progress.",
+                                    409,
+                                )
+                            dup_email.normalised_phone_number = e164_phone
+                        dup_email.full_name = clean_name
+                        dup_email.company_name = clean_company
+                        dup_email.expires_at = now + PENDING_REG_TTL_SECONDS
+                        dup_email.updated_at = now_iso
+                        db.flush()
+                        resumed = self._format_pg_status(dup_email)
+                        resumed["registrationToken"] = sign_registration_token(dup_email.registration_id)
+                        resumed["resumed"] = True
+                        return resumed
                     raise RegistrationError(
                         "A verification session for this email is already in progress. Complete verification or wait for it to expire.",
                         409,
@@ -387,10 +460,37 @@ class RegistrationStore:
 
             # Check if an active pending registration already claims this email or phone
             dup_email = conn.execute(
-                "SELECT registration_id FROM pending_registrations WHERE email = ? AND registration_status = 'pending' LIMIT 1",
+                "SELECT * FROM pending_registrations WHERE email = ? AND registration_status = 'pending' LIMIT 1",
                 (email,),
             ).fetchone()
             if dup_email:
+                if verify_password(password, dup_email["password_hash"]):
+                    new_phone = dup_email["normalised_phone_number"]
+                    if new_phone != e164_phone and (not dup_email["email_verified"] and not dup_email["whatsapp_verified"]):
+                        other_phone = conn.execute(
+                            "SELECT registration_id FROM pending_registrations WHERE normalised_phone_number = ? AND registration_status = 'pending' AND registration_id != ? LIMIT 1",
+                            (e164_phone, dup_email["registration_id"]),
+                        ).fetchone()
+                        if other_phone:
+                            conn.execute("ROLLBACK")
+                            raise RegistrationError(
+                                "A verification session for this WhatsApp number is already in progress.",
+                                409,
+                            )
+                        new_phone = e164_phone
+                    conn.execute(
+                        "UPDATE pending_registrations SET full_name = ?, company_name = ?, normalised_phone_number = ?, expires_at = ?, updated_at = ? WHERE registration_id = ?",
+                        (clean_name, clean_company, new_phone, now + PENDING_REG_TTL_SECONDS, now_iso, dup_email["registration_id"]),
+                    )
+                    conn.execute("COMMIT")
+                    resumed_row = conn.execute(
+                        "SELECT * FROM pending_registrations WHERE registration_id = ?",
+                        (dup_email["registration_id"],),
+                    ).fetchone()
+                    resumed = self._format_status(resumed_row)
+                    resumed["registrationToken"] = sign_registration_token(dup_email["registration_id"])
+                    resumed["resumed"] = True
+                    return resumed
                 conn.execute("ROLLBACK")
                 raise RegistrationError(
                     "A verification session for this email is already in progress. Complete verification or wait for it to expire.",

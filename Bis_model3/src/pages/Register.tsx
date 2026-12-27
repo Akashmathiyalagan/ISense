@@ -185,9 +185,15 @@ export const Register: React.FC = () => {
       const tok = res.registrationToken || '';
       setPending(res);
       setRegToken(tok);
-      setStage('email_otp');
-      setIsLoading(false);
-      await sendEmailOtp(res.registrationId, tok);
+      if (res.emailVerified && !res.whatsappVerified) {
+        setStage('whatsapp_otp');
+        setIsLoading(false);
+        await sendWhatsAppOtp(res.registrationId, tok);
+      } else {
+        setStage('email_otp');
+        setIsLoading(false);
+        await sendEmailOtp(res.registrationId, tok);
+      }
     } catch (err: any) {
       setIsLoading(false);
       setError(err.message || 'Unable to start registration.');

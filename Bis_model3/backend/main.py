@@ -51,7 +51,7 @@ from admin_operations import (
     recover_pending_notifications,
     require_permission,
 )
-from sqlalchemy import update as sa_update
+from sqlalchemy import text as sa_text, update as sa_update
 from db.database import (
     check_db_health,
     get_database_url,
@@ -1931,7 +1931,7 @@ def login(payload: LoginRequest, request: Request, response: Response):
         )
 
     client_ip = _get_client_ip(request)
-    email = payload.email.strip().lower()
+    email = (payload.email or "").strip().lower()
 
     if not _login_rate_limiter.allow(f"ip:{client_ip}", 30, 60) or not _login_rate_limiter.allow(f"ip_email:{client_ip}:{email}", 10, 60):
         raise HTTPException(
@@ -1939,6 +1939,17 @@ def login(payload: LoginRequest, request: Request, response: Response):
             detail="Too many login attempts. Please wait a minute and try again.",
             headers={"Retry-After": "60"},
         )
+
+    if get_database_url():
+        try:
+            with get_db() as pg_session:
+                pg_session.execute(sa_text("SELECT 1"))
+        except Exception:
+            logger.error("Database unavailable during login attempt.")
+            raise HTTPException(
+                status_code=503,
+                detail="Service temporarily unavailable. Please try again later.",
+            )
 
     if _failed_login_tracker.count(f"fail:{email}", 900) >= 5:
         _record_audit_log(
@@ -1962,6 +1973,14 @@ def login(payload: LoginRequest, request: Request, response: Response):
         None
     )
 
+    if not user:
+        pending_reg = registration_store.get_pending_by_email(email)
+        if pending_reg and payload.password and verify_password(payload.password, pending_reg["password_hash"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Account verification incomplete. Complete both Email and WhatsApp verification before signing in.",
+            )
+
     if not user or (is_production() and is_demo_user(user)) or registration_store.is_user_deleted(user.get("id")):
         fail_count = _failed_login_tracker.record(f"fail:{email}", 900)
         _record_audit_log(
@@ -1975,7 +1994,13 @@ def login(payload: LoginRequest, request: Request, response: Response):
         save_state()
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    if user.get("accountStatus") == "suspended":
+    account_status = (user.get("accountStatus") or "active").strip().lower()
+    if account_status == "deleting":
+        fail_count = _failed_login_tracker.record(f"fail:{email}", 900)
+        save_state()
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    if account_status == "suspended":
         _record_audit_log(
             actor=user,
             action="login_blocked_suspended",
@@ -1990,7 +2015,22 @@ def login(payload: LoginRequest, request: Request, response: Response):
             detail="Your account has been suspended. Contact an administrator."
         )
 
-    if user.get("accountStatus") in {"pending_verification", "deleting"} or user.get("emailVerified") is False or user.get("whatsappVerified") is False:
+    if account_status in {"deactivated", "disabled"} or user.get("isActive") is False:
+        _record_audit_log(
+            actor=user,
+            action="login_blocked_deactivated",
+            target_type="user",
+            target_id=user.get("id", email),
+            outcome="denied",
+            details={"reason": "Account deactivated", "ip": client_ip},
+        )
+        save_state()
+        raise HTTPException(
+            status_code=403,
+            detail="Your account has been deactivated. Contact an administrator."
+        )
+
+    if account_status == "pending_verification" or user.get("emailVerified") is False or user.get("whatsappVerified") is False:
         raise HTTPException(
             status_code=403,
             detail="Account verification incomplete. Complete both Email and WhatsApp verification before signing in."
@@ -2041,7 +2081,15 @@ def login(payload: LoginRequest, request: Request, response: Response):
         outcome="success",
         details={"ip": client_ip},
     )
-    save_state()
+    try:
+        save_state()
+    except Exception:
+        sessions_db.pop(session_id, None)
+        logger.error("Failed to persist login session to database.")
+        raise HTTPException(
+            status_code=503,
+            detail="Service temporarily unavailable. Please try again later.",
+        )
     _set_auth_cookies(response, request, token)
 
     return {"user": sanitize_user(user), "token": token}
@@ -2103,10 +2151,10 @@ def register_initiate(payload: RegisterInitiateRequest):
         (u for u in users_db.values() if u.get("email", "").strip().lower() == email),
         None,
     )
-    if existing_user:
+    if existing_user and not registration_store.is_user_deleted(existing_user.get("id")):
         raise HTTPException(
             status_code=409,
-            detail="An account with this email address already exists."
+            detail="An account with this email address already exists. Please sign in or use password recovery."
         )
 
     existing_wa = whatsapp_link_store.get_active_link_by_phone(e164_phone)
