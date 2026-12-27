@@ -22,6 +22,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from db.database import get_database_url, get_db
@@ -371,6 +372,14 @@ class RegistrationStore:
 
         if self._pg_enabled():
             with get_db() as db:
+                db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                    {"k": f"reg_email:{email}"},
+                )
+                db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                    {"k": f"reg_phone:{e164_phone}"},
+                )
                 self._expire_stale_pending_pg(db, now)
 
                 dup_email = (

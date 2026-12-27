@@ -2159,6 +2159,10 @@ def register_initiate(payload: RegisterInitiateRequest):
 
     existing_wa = whatsapp_link_store.get_active_link_by_phone(e164_phone)
     if existing_wa:
+        if not _is_whatsapp_owner_active(existing_wa.get("user_id")):
+            whatsapp_link_store.release_if_owner_inactive(e164_phone, _is_whatsapp_owner_active)
+            existing_wa = None
+    if existing_wa:
         raise HTTPException(
             status_code=409,
             detail="This WhatsApp number is already linked to an active ISense account."
@@ -2354,9 +2358,8 @@ async def register_complete(payload: RegisterSessionRequest):
 
     existing_wa = whatsapp_link_store.get_active_link_by_phone(e164_phone)
     if existing_wa:
-        if existing_wa["user_id"] not in users_db:
-            # Clean up orphaned link left by an interrupted process crash before isense_db.json persisted
-            whatsapp_link_store.unlink_user(existing_wa["user_id"])
+        if not _is_whatsapp_owner_active(existing_wa.get("user_id")):
+            whatsapp_link_store.release_if_owner_inactive(e164_phone, _is_whatsapp_owner_active)
         else:
             registration_store.reopen_pending_on_failure(payload.registrationId)
             raise HTTPException(status_code=409, detail="This WhatsApp number is already linked to an active account.")
@@ -2379,6 +2382,7 @@ async def register_complete(payload: RegisterSessionRequest):
     created_session_id: Optional[str] = None
     try:
         users_db[new_user["id"]] = new_user
+        save_state_strict()
         whatsapp_link_store.link_verified_user_atomic(new_user["id"], e164_phone)
         wa_linked = True
         token, session_id = create_access_token(new_user["id"])
@@ -2392,6 +2396,10 @@ async def register_complete(payload: RegisterSessionRequest):
             sessions_db.pop(created_session_id, None)
         if wa_linked:
             whatsapp_link_store.unlink_user(new_user["id"])
+        try:
+            save_state_strict()
+        except Exception:
+            pass
         registration_store.reopen_pending_on_failure(payload.registrationId)
         raise HTTPException(status_code=e.status_code, detail=e.message)
     except Exception:
@@ -2400,6 +2408,10 @@ async def register_complete(payload: RegisterSessionRequest):
             sessions_db.pop(created_session_id, None)
         if wa_linked:
             whatsapp_link_store.unlink_user(new_user["id"])
+        try:
+            save_state_strict()
+        except Exception:
+            pass
         registration_store.reopen_pending_on_failure(payload.registrationId)
         logger.exception("Failed to persist completed registration; compensated WhatsApp link and user state.")
         raise HTTPException(
@@ -2414,6 +2426,15 @@ async def register_complete(payload: RegisterSessionRequest):
 class DeleteAccountRequest(BaseModel):
     password: str
     confirmation: str
+
+
+def _is_whatsapp_owner_active(user_id: Optional[str]) -> bool:
+    if not user_id or user_id not in users_db:
+        return False
+    if registration_store.is_user_deleted(user_id):
+        return False
+    st = (users_db[user_id].get("accountStatus") or "active").strip().lower()
+    return st != "deleting"
 
 
 def _purge_user_sessions(user_id: str) -> None:
@@ -2536,6 +2557,26 @@ def _execute_account_deletion(
     _purge_user_sessions(user_id)
     users_db.pop(user_id, None)
     save_state_strict()
+    if get_database_url():
+        try:
+            with get_db() as pg_session:
+                for aid in user_app_ids:
+                    pg_session.execute(sa_text("DELETE FROM application_documents WHERE application_id = :aid"), {"aid": aid})
+                    pg_session.execute(sa_text("DELETE FROM application_requirements WHERE application_id = :aid"), {"aid": aid})
+                    pg_session.execute(sa_text("DELETE FROM application_activities WHERE application_id = :aid"), {"aid": aid})
+                    pg_session.execute(sa_text("DELETE FROM application_revisions WHERE application_id = :aid"), {"aid": aid})
+                    pg_session.execute(sa_text("DELETE FROM application_ai_research_history WHERE application_id = :aid"), {"aid": aid})
+                    pg_session.execute(sa_text("DELETE FROM reviewer_assignments WHERE application_id = :aid"), {"aid": aid})
+                pg_session.execute(sa_text("DELETE FROM applications WHERE user_id = :uid"), {"uid": user_id})
+                pg_session.execute(sa_text("DELETE FROM push_subscriptions WHERE user_id = :uid"), {"uid": user_id})
+                pg_session.execute(sa_text("DELETE FROM notification_deliveries WHERE recipient_user_id = :uid"), {"uid": user_id})
+                pg_session.execute(sa_text("DELETE FROM user_notifications WHERE recipient_user_id = :uid"), {"uid": user_id})
+                pg_session.execute(sa_text("DELETE FROM password_reset_tokens WHERE user_id = :uid"), {"uid": user_id})
+                pg_session.execute(sa_text("DELETE FROM organisation_memberships WHERE user_id = :uid"), {"uid": user_id})
+                pg_session.execute(sa_text("DELETE FROM user_sessions WHERE user_id = :uid"), {"uid": user_id})
+                pg_session.execute(sa_text("DELETE FROM users WHERE id = :uid"), {"uid": user_id})
+        except Exception:
+            logger.exception("PostgreSQL user purge encountered an error during account deletion for %s", user_id)
 
     # 7. Mark deletion completed & anonymise PII in deletion journal
     try:
@@ -6022,6 +6063,7 @@ async def request_whatsapp_link_otp(
             detail="WhatsApp Business messaging provider is not configured. Configure WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID to send verification codes."
         )
 
+    whatsapp_link_store.release_if_owner_inactive(payload.phoneNumber, _is_whatsapp_owner_active)
     try:
         challenge = whatsapp_link_store.create_otp_challenge(current_user["id"], payload.phoneNumber)
     except WhatsAppLinkingError as e:

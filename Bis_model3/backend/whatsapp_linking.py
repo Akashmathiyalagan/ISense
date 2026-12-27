@@ -22,7 +22,7 @@ import sqlite3
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from sqlalchemy import case
 from sqlalchemy.exc import IntegrityError
@@ -782,6 +782,10 @@ class WhatsAppLinkStore:
                         (now_iso, now_iso, link_id),
                     )
                 else:
+                    conn.execute(
+                        "DELETE FROM whatsapp_links WHERE phone_number = ? AND status != 'connected'",
+                        (e164,),
+                    )
                     link_id = f"wal-{uuid.uuid4().hex[:12]}"
                     conn.execute(
                         """
@@ -1017,6 +1021,10 @@ class WhatsAppLinkStore:
 
             try:
                 conn.execute(
+                    "DELETE FROM whatsapp_links WHERE phone_number = ? AND status != 'connected'",
+                    (e164,),
+                )
+                conn.execute(
                     """
                     INSERT INTO whatsapp_links
                     (id, user_id, phone_number, verified, status, linked_at, last_message_at, created_at, updated_at)
@@ -1036,6 +1044,63 @@ class WhatsAppLinkStore:
             return self._format_status(row)
         except WhatsAppLinkingError:
             raise
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def release_if_owner_inactive(
+        self,
+        raw_phone: str,
+        is_owner_active: Callable[[str], bool],
+    ) -> bool:
+        """
+        Safely release a WhatsApp mapping only when its owning user_id is deleted,
+        tombstoned, or no longer exists. Never touches an active user's mapping.
+        """
+        try:
+            e164 = normalize_e164_phone(raw_phone)
+        except WhatsAppLinkingError:
+            return False
+
+        if self._pg_enabled():
+            with get_db() as db:
+                row = (
+                    db.query(WhatsappLink)
+                    .filter(WhatsappLink.phone_number == e164)
+                    .first()
+                )
+                if not row or is_owner_active(row.user_id):
+                    return False
+                stale_uid = row.user_id
+                db.query(WhatsappOtpChallenge).filter(
+                    WhatsappOtpChallenge.user_id == stale_uid
+                ).delete(synchronize_session=False)
+                db.query(WhatsappLink).filter(
+                    WhatsappLink.user_id == stale_uid,
+                    WhatsappLink.phone_number == e164,
+                ).delete(synchronize_session=False)
+                return True
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT user_id FROM whatsapp_links WHERE phone_number = ? LIMIT 1",
+                (e164,),
+            ).fetchone()
+            if not row or is_owner_active(row["user_id"]):
+                conn.execute("ROLLBACK")
+                return False
+            stale_uid = row["user_id"]
+            conn.execute("DELETE FROM whatsapp_otp_challenges WHERE user_id = ?", (stale_uid,))
+            conn.execute("DELETE FROM whatsapp_links WHERE user_id = ? AND phone_number = ?", (stale_uid, e164))
+            conn.execute("COMMIT")
+            return True
         except Exception:
             try:
                 conn.execute("ROLLBACK")
