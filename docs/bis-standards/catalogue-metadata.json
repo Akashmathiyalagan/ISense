@@ -2,10 +2,10 @@
   "source": "https://standards.bis.gov.in/website/know-your-standards",
   "published_standards_page": "https://standards.bis.gov.in/website/published-standards/published-standards-list?selectedType=7&totalRow=1",
   "api_endpoint": "https://standardsadmin.bis.gov.in/proposal-service/getWebsiteIndianStandardsList",
-  "retrieved_at_utc": "2026-11-01 10:36:14",
-  "api_reported_total_rows": 24031,
-  "raw_rows_fetched": 24031,
-  "pages_requested": 241,
-  "unique_is_number_records": 23942,
+  "retrieved_at_utc": "2026-12-01 21:24:33",
+  "api_reported_total_rows": 24139,
+  "raw_rows_fetched": 24139,
+  "pages_requested": 242,
+  "unique_is_number_records": 24049,
   "note": "Catalogue metadata only. This index does not include the full text of Indian Standards and does not determine whether any edition is current, compulsory, withdrawn, or applicable to a particular product. Check the individual official BIS record and current orders."
 }
