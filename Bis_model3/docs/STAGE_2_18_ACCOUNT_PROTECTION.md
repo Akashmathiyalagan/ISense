@@ -94,7 +94,15 @@ Copy the generated value into `ISENSE_MFA_ENCRYPTION_KEY`. Keep it backed up sec
 
 ## Local deployment steps
 
-From the backend directory:
+For a local Docker Compose deployment, run from `Bis_model3`:
+
+```powershell
+docker compose build backend
+docker compose up -d
+docker compose exec backend alembic upgrade head
+```
+
+For a non-Docker backend, run from the backend directory:
 
 ```powershell
 python -m pip install -r requirements.txt
