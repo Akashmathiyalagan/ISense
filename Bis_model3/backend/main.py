@@ -1554,8 +1554,10 @@ def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, res
         raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
     token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     user = users_db.get(user_id)
-    if not user:
+    if not user or registration_store.is_user_deleted(user_id):
         raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
+    if (user.get("accountStatus") or "active").lower() != "active" or user.get("isActive") is False or user.get("emailVerified") is False or user.get("whatsappVerified") is False:
+        raise HTTPException(status_code=403, detail="Account is not currently eligible to sign in.")
     if not _login_rate_limiter.allow(f"step-up:{user_id}:{_get_client_ip(request)}", 10, 300):
         raise HTTPException(status_code=429, detail="Too many verification attempts. Please wait and try again.", headers={"Retry-After": "300"})
 
@@ -1932,8 +1934,10 @@ def passkey_authentication_options(payload: PasskeyAuthenticationOptionsRequest,
     if not _login_rate_limiter.allow(f"passkey-options:{_get_client_ip(request)}", 10, 300):
         raise HTTPException(status_code=429, detail="Too many passkey attempts. Please wait and try again.", headers={"Retry-After": "300"})
     user = next((item for item in users_db.values() if (item.get("email") or "").strip().lower() == email), None)
-    if not user or (is_production() and is_demo_user(user)):
+    if not user or (is_production() and is_demo_user(user)) or registration_store.is_user_deleted(user.get("id")):
         raise HTTPException(status_code=400, detail="Passkey sign-in is unavailable for this account.")
+    if (user.get("accountStatus") or "active").lower() != "active" or user.get("isActive") is False or user.get("emailVerified") is False or user.get("whatsappVerified") is False:
+        raise HTTPException(status_code=403, detail="Account is not currently eligible to sign in.")
     try:
         from webauthn import generate_authentication_options
         from webauthn.helpers import options_to_json
@@ -1980,8 +1984,10 @@ def passkey_authentication_verify(
         if len(nonce) < 32:
             raise HTTPException(status_code=400, detail="Invalid or expired passkey challenge.")
         user = users_db.get(uid)
-        if not user:
+        if not user or registration_store.is_user_deleted(uid):
             raise HTTPException(status_code=400, detail="Invalid or expired passkey challenge.")
+        if (user.get("accountStatus") or "active").lower() != "active" or user.get("isActive") is False or user.get("emailVerified") is False or user.get("whatsappVerified") is False:
+            raise HTTPException(status_code=403, detail="Account is not currently eligible to sign in.")
         role = normalize_role(user)
         token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         credential_id = str(payload.credential.get("id") or "")
