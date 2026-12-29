@@ -2069,7 +2069,7 @@ def get_security_activity(
     if not current_user:
         raise HTTPException(status_code=401, detail="Authentication required.")
     result = audit_store.query_events(actor=str(current_user["id"]), category="auth", page=1, page_size=50)
-    return {"events": result.get("events", []), "total": result.get("total", 0)}
+    return {"events": result.get("logs", []), "total": result.get("total", 0)}
 
 
 @app.get("/api/devices")
