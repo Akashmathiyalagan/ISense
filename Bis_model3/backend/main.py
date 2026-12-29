@@ -1318,6 +1318,42 @@ def require_application_access(
 
 # Request models
 
+class MfaSetupRequest(BaseModel):
+    currentPassword: str
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=32)
+
+
+class MfaDisableRequest(BaseModel):
+    currentPassword: str
+    code: str = Field(min_length=6, max_length=32)
+
+
+class LoginMfaVerifyRequest(BaseModel):
+    challengeToken: str = Field(min_length=20, max_length=256)
+    code: str = Field(min_length=6, max_length=32)
+
+
+class PasskeyRegistrationVerifyRequest(BaseModel):
+    challengeToken: str = Field(min_length=20, max_length=256)
+    credential: Dict[str, Any]
+
+
+class PasskeyAuthenticationOptionsRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class PasskeyAuthenticationVerifyRequest(BaseModel):
+    challengeToken: str = Field(min_length=20, max_length=256)
+    credential: Dict[str, Any]
+
+
+class PasskeyDeleteRequest(BaseModel):
+    currentPassword: str
+
+
 # Stage 2.18: browser-device recognition. This cookie is a recognition signal,
 # not a substitute for password, MFA, or account-recovery verification.
 _DEVICE_COOKIE_NAME = "isense_device"
@@ -2195,42 +2231,6 @@ def revoke_trusted_device(
     except Exception:
         logger.exception("Trusted-device revocation failed for user %s.", user_id)
         raise HTTPException(status_code=503, detail="Unable to revoke this device. Please try again.")
-
-class MfaSetupRequest(BaseModel):
-    currentPassword: str
-
-
-class MfaCodeRequest(BaseModel):
-    code: str = Field(min_length=6, max_length=32)
-
-
-class MfaDisableRequest(BaseModel):
-    currentPassword: str
-    code: str = Field(min_length=6, max_length=32)
-
-
-class LoginMfaVerifyRequest(BaseModel):
-    challengeToken: str = Field(min_length=20, max_length=256)
-    code: str = Field(min_length=6, max_length=32)
-
-
-class PasskeyRegistrationVerifyRequest(BaseModel):
-    challengeToken: str = Field(min_length=20, max_length=256)
-    credential: Dict[str, Any]
-
-
-class PasskeyAuthenticationOptionsRequest(BaseModel):
-    email: str = Field(min_length=3, max_length=254)
-
-
-class PasskeyAuthenticationVerifyRequest(BaseModel):
-    challengeToken: str = Field(min_length=20, max_length=256)
-    credential: Dict[str, Any]
-
-
-class PasskeyDeleteRequest(BaseModel):
-    currentPassword: str
-
 
 class LoginRequest(BaseModel):
     email: str
