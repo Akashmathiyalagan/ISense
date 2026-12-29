@@ -69,7 +69,7 @@ from notification_orchestrator import (
     process_pending_deliveries,
     schedule_delivery_drain,
 )
-from db.models import AccountSecurity, LoginChallenge, PasswordResetToken, TrustedDevice, User as PgUser, UserSession as PgUserSession
+from db.models import AccountSecurity, LoginChallenge, PasskeyCredential, PasswordResetToken, TrustedDevice, User as PgUser, UserSession as PgUserSession, WebAuthnChallenge
 from account_security import (consume_recovery_code, decrypt_totp_secret, encrypt_totp_secret, generate_recovery_codes, generate_totp_secret, hash_recovery_code, totp_uri, verify_totp)
 from db.repository import PostgresRepository
 from rag.product_questionnaire import build_questionnaire
@@ -1775,6 +1775,288 @@ def regenerate_recovery_codes(
         raise HTTPException(status_code=503, detail="Unable to regenerate recovery codes.")
 
 
+def _webauthn_settings() -> Tuple[str, str]:
+    configured_origin = (os.getenv("WEBAUTHN_ORIGIN") or os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+    parsed = urlsplit(configured_origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(status_code=503, detail="WEBAUTHN_ORIGIN or FRONTEND_URL must be configured for passkeys.")
+    rp_id = (os.getenv("WEBAUTHN_RP_ID") or parsed.hostname).strip().lower()
+    if not rp_id or (parsed.hostname != rp_id and not parsed.hostname.endswith("." + rp_id)):
+        raise HTTPException(status_code=503, detail="WEBAUTHN_RP_ID does not match the configured frontend origin.")
+    if is_production_environment and parsed.scheme != "https":
+        raise HTTPException(status_code=503, detail="Passkeys require an HTTPS frontend in production.")
+    return rp_id, configured_origin
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(raw: str) -> bytes:
+    return base64.urlsafe_b64decode(raw + ("=" * ((4 - len(raw) % 4) % 4)))
+
+
+def _save_webauthn_challenge(user_id: str, role: str, purpose: str, challenge: bytes) -> str:
+    raw_token = f"{user_id}:{secrets.token_urlsafe(32)}"
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    row = WebAuthnChallenge(
+        challenge_hash=token_hash,
+        user_id=user_id,
+        challenge=_b64url_encode(challenge),
+        purpose=purpose,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    with get_rls_db(user_id, role) as pg_session:
+        pg_session.add(row)
+    return raw_token
+
+
+@app.post("/api/security/passkeys/registration-options")
+def passkey_registration_options(
+    payload: MfaSetupRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if not verify_password(payload.currentPassword, current_user.get("passwordHash", "")):
+        raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    if not get_database_url():
+        raise HTTPException(status_code=503, detail="Passkey registration requires PostgreSQL.")
+    try:
+        from webauthn import generate_registration_options
+        from webauthn.helpers import options_to_json
+        from webauthn.helpers.structs import AuthenticatorSelectionCriteria, ResidentKeyRequirement, UserVerificationRequirement, PublicKeyCredentialDescriptor
+
+        uid, role = str(current_user["id"]), normalize_role(current_user)
+        rp_id, _origin = _webauthn_settings()
+        with get_rls_db(uid, role) as pg_session:
+            existing = pg_session.query(PasskeyCredential).filter(
+                PasskeyCredential.user_id == uid,
+                PasskeyCredential.revoked_at.is_(None),
+            ).all()
+        options = generate_registration_options(
+            rp_id=rp_id,
+            rp_name="ISense",
+            user_id=uid.encode("utf-8"),
+            user_name=current_user.get("email", uid),
+            user_display_name=current_user.get("fullName", current_user.get("email", uid)),
+            exclude_credentials=[
+                PublicKeyCredentialDescriptor(id=_b64url_decode(row.credential_id))
+                for row in existing
+            ],
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                resident_key=ResidentKeyRequirement.PREFERRED,
+                user_verification=UserVerificationRequirement.REQUIRED,
+            ),
+        )
+        challenge_token = _save_webauthn_challenge(uid, role, "registration", options.challenge)
+        return {"challengeToken": challenge_token, "options": json.loads(options_to_json(options))}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Passkey registration options failed.")
+        raise HTTPException(status_code=503, detail="Unable to start passkey registration.")
+
+
+@app.post("/api/security/passkeys/registration-verify")
+def passkey_registration_verify(
+    payload: PasskeyRegistrationVerifyRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    try:
+        from webauthn import verify_registration_response
+        uid, role = str(current_user["id"]), normalize_role(current_user)
+        raw = payload.challengeToken.strip()
+        challenge_user_id, nonce = raw.split(":", 1)
+        if challenge_user_id != uid or len(nonce) < 32:
+            raise HTTPException(status_code=400, detail="Invalid or expired passkey challenge.")
+        token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        rp_id, origin = _webauthn_settings()
+        with get_rls_db(uid, role) as pg_session:
+            challenge = pg_session.query(WebAuthnChallenge).filter(
+                WebAuthnChallenge.challenge_hash == token_hash,
+                WebAuthnChallenge.user_id == uid,
+                WebAuthnChallenge.purpose == "registration",
+                WebAuthnChallenge.consumed_at.is_(None),
+                WebAuthnChallenge.expires_at > datetime.now(timezone.utc),
+            ).with_for_update().one_or_none()
+            if not challenge:
+                raise HTTPException(status_code=400, detail="Invalid or expired passkey challenge.")
+            verified = verify_registration_response(
+                credential=payload.credential,
+                expected_challenge=_b64url_decode(challenge.challenge),
+                expected_rp_id=rp_id,
+                expected_origin=origin,
+                require_user_verification=True,
+            )
+            credential_id = _b64url_encode(verified.credential_id)
+            duplicate = pg_session.query(PasskeyCredential).filter(
+                PasskeyCredential.credential_id == credential_id
+            ).first()
+            if duplicate:
+                raise HTTPException(status_code=409, detail="This passkey is already registered.")
+            pg_session.add(PasskeyCredential(
+                id=f"pk-{uuid.uuid4().hex}",
+                user_id=uid,
+                credential_id=credential_id,
+                public_key=_b64url_encode(verified.credential_public_key),
+                sign_count=verified.sign_count,
+                device_name="Passkey",
+            ))
+            challenge.consumed_at = datetime.now(timezone.utc)
+        _record_audit_log(actor=current_user, action="passkey_registered", target_type="user", target_id=uid, outcome="success")
+        return {"message": "Passkey registered successfully."}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Passkey registration verification failed.")
+        raise HTTPException(status_code=400, detail="Passkey registration could not be verified.")
+
+
+@app.post("/api/security/passkeys/authentication-options")
+def passkey_authentication_options(payload: PasskeyAuthenticationOptionsRequest):
+    email = payload.email.strip().lower()
+    user = next((item for item in users_db.values() if (item.get("email") or "").strip().lower() == email), None)
+    if not user or (is_production() and is_demo_user(user)):
+        raise HTTPException(status_code=400, detail="Passkey sign-in is unavailable for this account.")
+    try:
+        from webauthn import generate_authentication_options
+        from webauthn.helpers import options_to_json
+        from webauthn.helpers.structs import PublicKeyCredentialDescriptor, UserVerificationRequirement
+
+        uid, role = str(user["id"]), normalize_role(user)
+        rp_id, _origin = _webauthn_settings()
+        with get_rls_db(uid, role) as pg_session:
+            credentials = pg_session.query(PasskeyCredential).filter(
+                PasskeyCredential.user_id == uid,
+                PasskeyCredential.revoked_at.is_(None),
+            ).all()
+        if not credentials:
+            raise HTTPException(status_code=400, detail="Passkey sign-in is unavailable for this account.")
+        options = generate_authentication_options(
+            rp_id=rp_id,
+            allow_credentials=[
+                PublicKeyCredentialDescriptor(id=_b64url_decode(item.credential_id))
+                for item in credentials
+            ],
+            user_verification=UserVerificationRequirement.REQUIRED,
+        )
+        challenge_token = _save_webauthn_challenge(uid, role, "authentication", options.challenge)
+        return {"challengeToken": challenge_token, "options": json.loads(options_to_json(options))}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Passkey authentication options failed.")
+        raise HTTPException(status_code=503, detail="Unable to start passkey sign-in.")
+
+
+@app.post("/api/security/passkeys/authentication-verify")
+def passkey_authentication_verify(
+    payload: PasskeyAuthenticationVerifyRequest,
+    request: Request,
+    response: Response,
+):
+    try:
+        from webauthn import verify_authentication_response
+        raw = payload.challengeToken.strip()
+        uid, nonce = raw.split(":", 1)
+        if len(nonce) < 32:
+            raise HTTPException(status_code=400, detail="Invalid or expired passkey challenge.")
+        user = users_db.get(uid)
+        if not user:
+            raise HTTPException(status_code=400, detail="Invalid or expired passkey challenge.")
+        role = normalize_role(user)
+        token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        credential_id = str(payload.credential.get("id") or "")
+        if not credential_id:
+            raise HTTPException(status_code=400, detail="Passkey credential is missing.")
+        rp_id, origin = _webauthn_settings()
+        with get_rls_db(uid, role) as pg_session:
+            challenge = pg_session.query(WebAuthnChallenge).filter(
+                WebAuthnChallenge.challenge_hash == token_hash,
+                WebAuthnChallenge.user_id == uid,
+                WebAuthnChallenge.purpose == "authentication",
+                WebAuthnChallenge.consumed_at.is_(None),
+                WebAuthnChallenge.expires_at > datetime.now(timezone.utc),
+            ).with_for_update().one_or_none()
+            credential = pg_session.query(PasskeyCredential).filter(
+                PasskeyCredential.user_id == uid,
+                PasskeyCredential.credential_id == credential_id,
+                PasskeyCredential.revoked_at.is_(None),
+            ).with_for_update().one_or_none()
+            if not challenge or not credential:
+                raise HTTPException(status_code=400, detail="Invalid or expired passkey challenge.")
+            verified = verify_authentication_response(
+                credential=payload.credential,
+                expected_challenge=_b64url_decode(challenge.challenge),
+                expected_rp_id=rp_id,
+                expected_origin=origin,
+                credential_public_key=_b64url_decode(credential.public_key),
+                credential_current_sign_count=credential.sign_count,
+                require_user_verification=True,
+            )
+            credential.sign_count = verified.new_sign_count
+            credential.last_used_at = datetime.now(timezone.utc)
+            challenge.consumed_at = datetime.now(timezone.utc)
+        token, session_id = create_access_token(uid)
+        sessions_db[session_id] = uid
+        try:
+            save_state_strict()
+        except Exception:
+            sessions_db.pop(session_id, None)
+            raise critical_persistence_error()
+        recognised = _remember_and_bind_login_device(user, request, response, session_id)
+        if not recognised:
+            _record_audit_log(actor=user, action="new_device_login", target_type="user", target_id=uid, outcome="success", details={"ip": _get_client_ip(request), "authMethod": "passkey"}, request=request)
+        _record_audit_log(actor=user, action="passkey_login_success", target_type="session", target_id=session_id, outcome="success", request=request)
+        _set_auth_cookies(response, request, token)
+        return {"user": sanitize_user(user), "token": token}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Passkey authentication failed.")
+        raise HTTPException(status_code=401, detail="Passkey sign-in could not be verified.")
+
+
+@app.get("/api/security/passkeys")
+def list_passkeys(current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user)):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    uid, role = str(current_user["id"]), normalize_role(current_user)
+    with get_rls_db(uid, role) as pg_session:
+        rows = pg_session.query(PasskeyCredential).filter(
+            PasskeyCredential.user_id == uid,
+            PasskeyCredential.revoked_at.is_(None),
+        ).order_by(PasskeyCredential.created_at.desc()).all()
+        return {"passkeys": [{"id": row.id, "deviceName": row.device_name, "createdAt": row.created_at.isoformat(), "lastUsedAt": row.last_used_at.isoformat() if row.last_used_at else None} for row in rows]}
+
+
+@app.delete("/api/security/passkeys/{passkey_id}")
+def revoke_passkey(
+    passkey_id: str,
+    payload: PasskeyDeleteRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if not verify_password(payload.currentPassword, current_user.get("passwordHash", "")):
+        raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    uid, role = str(current_user["id"]), normalize_role(current_user)
+    with get_rls_db(uid, role) as pg_session:
+        row = pg_session.query(PasskeyCredential).filter(
+            PasskeyCredential.id == passkey_id,
+            PasskeyCredential.user_id == uid,
+            PasskeyCredential.revoked_at.is_(None),
+        ).with_for_update().one_or_none()
+        if not row:
+            raise HTTPException(status_code=404, detail="Passkey not found.")
+        row.revoked_at = datetime.now(timezone.utc)
+    _record_audit_log(actor=current_user, action="passkey_revoked", target_type="user", target_id=uid, outcome="success")
+    return {"message": "Passkey removed."}
+
+
 @app.get("/api/security/activity")
 def get_security_activity(
     current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
@@ -1901,6 +2183,24 @@ class MfaDisableRequest(BaseModel):
 class LoginMfaVerifyRequest(BaseModel):
     challengeToken: str = Field(min_length=20, max_length=256)
     code: str = Field(min_length=6, max_length=32)
+
+
+class PasskeyRegistrationVerifyRequest(BaseModel):
+    challengeToken: str = Field(min_length=20, max_length=256)
+    credential: Dict[str, Any]
+
+
+class PasskeyAuthenticationOptionsRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class PasskeyAuthenticationVerifyRequest(BaseModel):
+    challengeToken: str = Field(min_length=20, max_length=256)
+    credential: Dict[str, Any]
+
+
+class PasskeyDeleteRequest(BaseModel):
+    currentPassword: str
 
 
 class LoginRequest(BaseModel):
