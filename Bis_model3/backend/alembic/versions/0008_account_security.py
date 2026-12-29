@@ -40,7 +40,7 @@ def upgrade() -> None:
             challenge_type VARCHAR(16) NOT NULL,
             otp_hash VARCHAR(128) NULL,
             otp_salt VARCHAR(64) NULL,
-            device_token_hash VARCHAR(64) NULL,
+            browser_binding_hash VARCHAR(64) NULL,
             user_agent VARCHAR(512) NULL,
             ip_address VARCHAR(64) NULL,
             expires_at TIMESTAMPTZ NOT NULL,
