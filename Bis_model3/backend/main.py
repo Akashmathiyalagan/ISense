@@ -1387,7 +1387,7 @@ def _is_trusted_device(user: Dict[str, Any], request: Request) -> bool:
 def _create_login_challenge(user: Dict[str, Any], request: Request, challenge_type: str) -> Dict[str, Any]:
     if not get_database_url():
         raise HTTPException(status_code=503, detail="Secure login verification requires the configured PostgreSQL database.")
-    raw_challenge = secrets.token_urlsafe(32)
+    raw_challenge = f"{user['id']}:{secrets.token_urlsafe(32)}"
     token_hash = hashlib.sha256(raw_challenge.encode("utf-8")).hexdigest()
     now = datetime.now(timezone.utc)
     otp = f"{secrets.randbelow(900000) + 100000}" if challenge_type == "email" else None
@@ -1545,22 +1545,18 @@ def _remember_login_device(user: Dict[str, Any], request: Request, response: Res
 @app.post("/api/auth/login/verify")
 def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, response: Response):
     raw = payload.challengeToken.strip()
-    token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    # Resolve owner from the challenge without exposing account existence.
     try:
-        with get_db() as pg_session:
-            challenge_stub = pg_session.get(LoginChallenge, token_hash)
-            if not challenge_stub:
-                raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
-            user_id = challenge_stub.user_id
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Login challenge lookup failed.")
-        raise HTTPException(status_code=503, detail="Unable to verify sign-in. Please try again.")
+        user_id, nonce = raw.split(":", 1)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
+    if not user_id or len(nonce) < 32:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
+    token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     user = users_db.get(user_id)
     if not user:
         raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
+    if not _login_rate_limiter.allow(f"step-up:{user_id}:{_get_client_ip(request)}", 10, 300):
+        raise HTTPException(status_code=429, detail="Too many verification attempts. Please wait and try again.", headers={"Retry-After": "300"})
 
     now = datetime.now(timezone.utc)
     accepted = False
