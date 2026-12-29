@@ -34,7 +34,7 @@ No authenticated session is issued before the step-up challenge succeeds.
 - RFC 6238-compatible six-digit TOTP (30-second time step; ±1 step tolerance).
 - TOTP secret encrypted at rest using Fernet.
 - Separate `ISENSE_MFA_ENCRYPTION_KEY` configuration; never store the raw secret in the database.
-- Authenticator setup requires the current password and confirmation of a valid TOTP code.
+- Authenticator setup requires the current password and confirmation of a valid TOTP code within ten minutes.
 - Disabling TOTP requires the current password and a valid TOTP or unused recovery code.
 
 ### 4. Recovery codes
