@@ -154,6 +154,19 @@ export const Settings: React.FC = () => {
   const [pwdBusy, setPwdBusy] = useState(false);
   const [resetEmailBusy, setResetEmailBusy] = useState(false);
 
+  // Stage 2.18: remembered browser/device inventory.
+  const [trustedDevices, setTrustedDevices] = useState<Array<{
+    id: string;
+    deviceName: string;
+    lastIp?: string | null;
+    lastSeenAt?: string | null;
+    lastLoginAt?: string | null;
+    currentDevice: boolean;
+  }>>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState("");
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
+
   // Notifications & Preferences state
   const [notifications, setNotifications] = useState({
     inAppNotifications: true,
@@ -268,6 +281,44 @@ export const Settings: React.FC = () => {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (activeSection !== 'security') return;
+    let active = true;
+    setDevicesLoading(true);
+    setDevicesError('');
+    apiClient.get<{ devices: Array<{
+      id: string;
+      deviceName: string;
+      lastIp?: string | null;
+      lastSeenAt?: string | null;
+      lastLoginAt?: string | null;
+      currentDevice: boolean;
+    }> }>('/api/devices')
+      .then((res) => {
+        if (active) setTrustedDevices(res.data.devices || []);
+      })
+      .catch((err) => {
+        if (active) setDevicesError(handleApiError(err));
+      })
+      .finally(() => {
+        if (active) setDevicesLoading(false);
+      });
+    return () => { active = false; };
+  }, [activeSection]);
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setRevokingDeviceId(deviceId);
+    setDevicesError('');
+    try {
+      await apiClient.delete(`/api/devices/${encodeURIComponent(deviceId)}`);
+      setTrustedDevices((items) => items.filter((item) => item.id !== deviceId));
+    } catch (err) {
+      setDevicesError(handleApiError(err));
+    } finally {
+      setRevokingDeviceId(null);
+    }
+  };
 
   useEffect(() => {
     const syncConsent = () => {
@@ -945,6 +996,57 @@ export const Settings: React.FC = () => {
                       </span>
                     </div>
                   </div>
+
+                  <section className="space-y-3 pt-4 border-t border-slate-200">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900">Your recognised devices</h3>
+                        <p className="text-slate-500 mt-0.5">
+                          Browsers that have successfully signed in to your ISense account.
+                        </p>
+                      </div>
+                      <span className="text-[11px] text-slate-500">{trustedDevices.length} device(s)</span>
+                    </div>
+                    {devicesLoading && <p className="text-slate-500">Loading devices…</p>}
+                    {devicesError && <p role="alert" className="text-amber-700">{devicesError}</p>}
+                    {!devicesLoading && !devicesError && trustedDevices.length === 0 && (
+                      <p className="rounded-lg border border-slate-200 p-3 text-slate-500">
+                        No recognised devices are recorded yet. Sign in again after the Stage 2.18 database migration is applied.
+                      </p>
+                    )}
+                    <div className="space-y-2">
+                      {trustedDevices.map((device) => (
+                        <div key={device.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-slate-200 p-3">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="font-semibold text-slate-800">{device.deviceName}</p>
+                              {device.currentDevice && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold">
+                                  This device
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-slate-500 mt-1">
+                              Last activity: {device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : 'Not available'}
+                              {device.lastIp ? ` · IP ${device.lastIp}` : ''}
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            isLoading={revokingDeviceId === device.id}
+                            onClick={() => handleRevokeDevice(device.id)}
+                          >
+                            Remove device
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Device recognition is an additional risk signal, not a replacement for your password or two-step verification.
+                    </p>
+                  </section>
 
                   <form onSubmit={handleChangePassword} className="space-y-3 pt-4 border-t border-slate-200 max-w-md">
                     <h3 className="text-sm font-semibold text-slate-900">Change Password</h3>
