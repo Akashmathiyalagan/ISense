@@ -1173,12 +1173,12 @@ export const Settings: React.FC = () => {
                         <div className="space-y-2">
                           <p className="text-xs text-slate-600">{recoveryCodesRemaining} recovery code(s) remaining.</p>
                           <label className="block text-xs font-medium text-slate-700">Authenticator code</label>
-                          <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} inputMode="numeric" maxLength={32} className="w-full max-w-xs rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="6-digit code" />
+                          <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} inputMode="numeric" maxLength={32} className="w-full max-w-xs rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="Authenticator or recovery code" />
                           <label className="block text-xs font-medium text-slate-700">Current password to disable MFA</label>
                           <PasswordInput value={mfaPassword} onChange={setMfaPassword} placeholder="Current password" ariaLabel="Current password to disable two-step verification" />
                           <div className="flex flex-wrap gap-2">
-                            <Button type="button" size="sm" variant="outline" isLoading={mfaBusy} disabled={mfaCode.length !== 6} onClick={handleRegenerateRecoveryCodes}>Generate new recovery codes</Button>
-                            <Button type="button" size="sm" variant="outline" isLoading={mfaBusy} disabled={!mfaPassword || mfaCode.length !== 6} onClick={handleDisableTotp}>Disable two-step verification</Button>
+                            <Button type="button" size="sm" variant="outline" isLoading={mfaBusy} disabled={mfaCode.length !== 6 && mfaCode.length !== 10} onClick={handleRegenerateRecoveryCodes}>Generate new recovery codes</Button>
+                            <Button type="button" size="sm" variant="outline" isLoading={mfaBusy} disabled={!mfaPassword || (mfaCode.length !== 6 && mfaCode.length !== 10)} onClick={handleDisableTotp}>Disable two-step verification</Button>
                           </div>
                         </div>
                       )}
