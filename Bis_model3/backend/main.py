@@ -1421,7 +1421,7 @@ def _is_trusted_device(user: Dict[str, Any], request: Request) -> bool:
         return False
 
 
-def _create_login_challenge(user: Dict[str, Any], request: Request, challenge_type: str) -> Dict[str, Any]:
+def _create_login_challenge(user: Dict[str, Any], request: Request, response: Response, challenge_type: str) -> Dict[str, Any]:
     if not get_database_url():
         raise HTTPException(status_code=503, detail="Secure login verification requires the configured PostgreSQL database.")
     raw_challenge = f"{user['id']}:{secrets.token_urlsafe(32)}"
@@ -1430,8 +1430,17 @@ def _create_login_challenge(user: Dict[str, Any], request: Request, challenge_ty
     otp = f"{secrets.randbelow(900000) + 100000}" if challenge_type == "email" else None
     otp_salt = secrets.token_hex(16) if otp else None
     otp_hash = hashlib.pbkdf2_hmac("sha256", otp.encode("utf-8"), bytes.fromhex(otp_salt), 120_000).hex() if otp and otp_salt else None
-    raw_device = (request.cookies.get(_DEVICE_COOKIE_NAME) or "").strip()
-    device_hash = hashlib.sha256(raw_device.encode("utf-8")).hexdigest() if raw_device else None
+    browser_binding = secrets.token_urlsafe(32)
+    device_hash = hashlib.sha256(browser_binding.encode("utf-8")).hexdigest()
+    response.set_cookie(
+        key="isense_login_challenge",
+        value=browser_binding,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="lax",
+        path="/",
+        max_age=600,
+    )
     user_id, role = str(user["id"]), normalize_role(user)
     challenge = LoginChallenge(
         token_hash=token_hash,
@@ -1610,7 +1619,16 @@ def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, res
                 LoginChallenge.token_hash == token_hash,
                 LoginChallenge.user_id == user_id,
             ).with_for_update().one_or_none()
-            if not challenge or challenge.consumed_at is not None or challenge.expires_at <= now or challenge.attempts >= challenge.max_attempts:
+            browser_binding = (request.cookies.get("isense_login_challenge") or "").strip()
+            browser_binding_hash = hashlib.sha256(browser_binding.encode("utf-8")).hexdigest() if browser_binding else ""
+            if (
+                not challenge
+                or challenge.consumed_at is not None
+                or challenge.expires_at <= now
+                or challenge.attempts >= challenge.max_attempts
+                or not challenge.device_token_hash
+                or not hmac.compare_digest(challenge.device_token_hash, browser_binding_hash)
+            ):
                 challenge_error = True
             else:
                 challenge.attempts += 1
@@ -1678,6 +1696,12 @@ def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, res
         outcome="success",
         details={"ip": client_ip, "verificationMethod": "totp_or_email"},
         request=request,
+    )
+    response.delete_cookie(
+        key="isense_login_challenge",
+        path="/",
+        samesite="lax",
+        secure=_is_https_request(request),
     )
     _set_auth_cookies(response, request, token)
     return {"user": sanitize_user(user), "token": token}
@@ -3082,7 +3106,7 @@ def login(payload: LoginRequest, request: Request, response: Response):
                 details={"ip": client_ip, "device": _device_label(request.headers.get("user-agent", ""))},
                 request=request,
             )
-            return _create_login_challenge(user, request, challenge_type)
+            return _create_login_challenge(user, request, response, challenge_type)
 
     # Upgrade old SHA-256 hashes to Argon2 after successful verification.
     if is_legacy_password_hash(password_hash):
