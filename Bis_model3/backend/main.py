@@ -2859,7 +2859,7 @@ def reset_password(payload: ResetPasswordRequest):
 
     try:
         if get_database_url():
-            with get_db() as pg_session:
+            with get_rls_db(user_id, normalize_role(user)) as pg_session:
                 pg_user = pg_session.get(PgUser, user_id)
                 if pg_user is not None:
                     pg_user.password_hash = new_pw_hash
