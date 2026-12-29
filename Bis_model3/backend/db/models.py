@@ -247,7 +247,7 @@ class LoginChallenge(Base):
     challenge_type: Mapped[str] = mapped_column(String(16), nullable=False)
     otp_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     otp_salt: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    device_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    browser_binding_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
