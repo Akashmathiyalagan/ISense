@@ -12,6 +12,7 @@ import { MessageCircle, ShieldCheck, ArrowRight, Mail, AlertCircle, CheckCircle2
 import { useAuth } from '../hooks/useAuth';
 import { Button } from '../components/common/Button';
 import { PasswordInput } from '../components/common/PasswordInput';
+import { authApi } from '../services/authApi';
 
 export const Login: React.FC = () => {
 
@@ -22,7 +23,10 @@ export const Login: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsVerification, setNeedsVerification] = useState(false);
-  const { loginWithStatus } = useAuth();
+  const [challengeToken, setChallengeToken] = useState('');
+  const [challengeType, setChallengeType] = useState<'totp' | 'email'>('email');
+  const [mfaCode, setMfaCode] = useState('');
+  const { loginWithStatus, completeVerifiedSession } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [accountDeleted] = useState<boolean>(() => {
@@ -43,10 +47,29 @@ export const Login: React.FC = () => {
     setError(null);
     setNeedsVerification(false);
     setIsLoading(true);
+    if (challengeToken) {
+      try {
+        const verified = await authApi.verifyLoginChallenge(challengeToken, mfaCode.trim());
+        completeVerifiedSession(verified.user, verified.token);
+        navigate('/dashboard');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Verification failed.');
+      } finally {
+        setIsLoading(false);
+      }
+      return;
+    }
     const result = await loginWithStatus({ email: email.trim(), password });
     setIsLoading(false);
     if (result.ok) {
       navigate('/dashboard');
+      return;
+    }
+    if (result.requiresMfa && result.challengeToken) {
+      setChallengeToken(result.challengeToken);
+      setChallengeType(result.challengeType || 'email');
+      setPassword('');
+      setMfaCode('');
       return;
     }
     const msg = result.error || 'Invalid email or password.';
@@ -120,6 +143,8 @@ export const Login: React.FC = () => {
             </div>
           )}
 
+          {!challengeToken && (
+          <>
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">Email Address</label>
             <div className="relative">
@@ -150,6 +175,38 @@ export const Login: React.FC = () => {
               ariaLabel="Password"
             />
           </div>
+          </>
+          )}
+
+          {challengeToken && (
+            <div className="space-y-3">
+              <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900">
+                {challengeType === 'totp'
+                  ? 'This is a new or unrecognised device. Enter the code from your authenticator app, or use one of your saved recovery codes.'
+                  : 'This is a new or unrecognised device. We sent a verification code to your registered email address.'}
+              </div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                {challengeType === 'totp' ? 'Authenticator or recovery code' : 'Email verification code'}
+              </label>
+              <input
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                required
+                maxLength={32}
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+                placeholder={challengeType === 'totp' ? 'Enter code' : '6-digit code'}
+                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2.5 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <button
+                type="button"
+                onClick={() => { setChallengeToken(''); setMfaCode(''); setError(null); }}
+                className="text-xs font-semibold text-blue-600 hover:underline"
+              >
+                Back to password sign-in
+              </button>
+            </div>
+          )}
 
           <Button
             type="submit"
