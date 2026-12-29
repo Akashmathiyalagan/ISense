@@ -229,6 +229,7 @@ class AccountSecurity(Base):
     user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     pending_totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pending_totp_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     recovery_codes_json: Mapped[List[str]] = mapped_column(JSONType, nullable=False, default=list)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
