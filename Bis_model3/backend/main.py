@@ -1924,6 +1924,7 @@ class ForgotPasswordRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     token: str
     newPassword: str
+    verificationCode: Optional[str] = None
 
 class CreateAppRequest(BaseModel):
     productName: str
@@ -2429,6 +2430,45 @@ def reset_password(payload: ResetPasswordRequest):
         raise HTTPException(status_code=400, detail="Invalid or expired reset link.")
 
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    token_record = password_reset_tokens.get(token_hash)
+    reset_owner_id: Optional[str] = None
+    if get_database_url():
+        try:
+            with get_db() as lookup_session:
+                reset_row = lookup_session.get(PasswordResetToken, token_hash)
+                if reset_row:
+                    reset_owner_id = reset_row.user_id
+        except Exception:
+            logger.exception("Could not inspect password reset ownership.")
+            raise critical_persistence_error()
+    if reset_owner_id is None and token_record:
+        reset_owner_id = token_record.get("userId")
+
+    pending_recovery_hashes: Optional[List[str]] = None
+    if reset_owner_id:
+        reset_owner = users_db.get(reset_owner_id)
+        if reset_owner:
+            try:
+                with get_rls_db(reset_owner_id, normalize_role(reset_owner)) as security_session:
+                    security_record = security_session.get(AccountSecurity, reset_owner_id)
+                    if security_record and security_record.totp_enabled and security_record.totp_secret_enc:
+                        supplied_code = (payload.verificationCode or "").strip()
+                        if not supplied_code:
+                            raise HTTPException(status_code=401, detail="Two-step verification is enabled. Enter an authenticator or recovery code to reset your password.")
+                        secret = decrypt_totp_secret(security_record.totp_secret_enc)
+                        verified = verify_totp(secret, supplied_code)
+                        if not verified:
+                            verified, remaining_codes = consume_recovery_code(supplied_code, security_record.recovery_codes_json or [])
+                            if verified:
+                                pending_recovery_hashes = remaining_codes
+                        if not verified:
+                            raise HTTPException(status_code=401, detail="Authenticator or recovery code is incorrect.")
+            except HTTPException:
+                raise
+            except Exception:
+                logger.exception("Password-reset MFA verification failed for %s.", reset_owner_id)
+                raise critical_persistence_error()
+
     pg_user_id: Optional[str] = None
     if get_database_url():
         if not check_db_health().get("connected"):
@@ -2445,8 +2485,6 @@ def reset_password(payload: ResetPasswordRequest):
         except Exception:
             logger.exception("Atomic PostgreSQL password-reset token consumption failed.")
             raise critical_persistence_error()
-
-    token_record = password_reset_tokens.get(token_hash)
 
     if pg_user_id is not None:
         user_id = pg_user_id
@@ -2511,6 +2549,10 @@ def reset_password(payload: ResetPasswordRequest):
                 if pg_user is not None:
                     pg_user.password_hash = new_pw_hash
                     pg_user.version += 1
+                    if pending_recovery_hashes is not None:
+                        security_record = pg_session.get(AccountSecurity, user_id)
+                        if security_record is not None:
+                            security_record.recovery_codes_json = pending_recovery_hashes
                     pg_session.execute(
                         sa_update(PgUserSession)
                         .where(PgUserSession.user_id == user_id, PgUserSession.revoked == False)
