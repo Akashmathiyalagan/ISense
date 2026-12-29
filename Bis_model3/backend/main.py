@@ -1233,6 +1233,21 @@ def get_current_auth_user(
     user = users_db.get(user_id)
     if not user:
         return None
+    if get_database_url():
+        try:
+            with get_rls_db(str(user_id), normalize_role(user)) as pg_session:
+                db_session = pg_session.get(PgUserSession, str(session_id))
+                if not db_session or db_session.user_id != user_id or db_session.revoked:
+                    sessions_db.pop(session_id, None)
+                    return None
+                if db_session.device_id:
+                    device_row = pg_session.get(TrustedDevice, db_session.device_id)
+                    if not device_row or device_row.revoked_at is not None:
+                        sessions_db.pop(session_id, None)
+                        return None
+        except Exception:
+            logger.exception("Persistent session validation failed for user %s.", user_id)
+            return None
     if user.get("accountStatus") in {"pending_verification", "deleting", "suspended"} or user.get("emailVerified") is False or user.get("whatsappVerified") is False:
         if user.get("accountStatus") == "suspended":
             sessions_db.pop(session_id, None)
@@ -1645,7 +1660,7 @@ def totp_status(current_user: Optional[Dict[str, Any]] = Depends(get_current_aut
 
 @app.post("/api/security/totp/setup")
 def setup_totp(
-    payload: MfaDisableRequest,
+    payload: MfaSetupRequest,
     current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
 ):
     if not current_user:
@@ -1844,6 +1859,14 @@ def revoke_trusted_device(
                 raise HTTPException(status_code=404, detail="Device not found.")
             device.revoked_at = datetime.now(timezone.utc)
             is_current = bool(current_hash and hmac.compare_digest(device.device_token_hash, current_hash))
+            bound_sessions = (
+                pg_session.query(PgUserSession)
+                .filter(PgUserSession.user_id == user_id, PgUserSession.device_id == device.id, PgUserSession.revoked == False)
+                .all()
+            )
+            for bound_session in bound_sessions:
+                bound_session.revoked = True
+                sessions_db.pop(bound_session.jti, None)
         if is_current:
             response.delete_cookie(
                 key=_DEVICE_COOKIE_NAME,
@@ -1865,6 +1888,10 @@ def revoke_trusted_device(
     except Exception:
         logger.exception("Trusted-device revocation failed for user %s.", user_id)
         raise HTTPException(status_code=503, detail="Unable to revoke this device. Please try again.")
+
+class MfaSetupRequest(BaseModel):
+    currentPassword: str
+
 
 class MfaCodeRequest(BaseModel):
     code: str = Field(min_length=6, max_length=32)
