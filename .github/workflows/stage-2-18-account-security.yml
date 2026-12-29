@@ -68,5 +68,11 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: Bis_model3/package-lock.json
+      - name: Validate Docker Compose configuration
+        env:
+          JWT_SECRET_KEY: stage-2.18-ci-only-not-for-production
+          ISENSE_MFA_ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMA==
+          FRONTEND_URL: http://localhost:8080
+        run: docker compose config --quiet
       - run: npm ci
       - run: npm run build
