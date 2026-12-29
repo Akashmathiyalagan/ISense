@@ -69,7 +69,7 @@ from notification_orchestrator import (
     process_pending_deliveries,
     schedule_delivery_drain,
 )
-from db.models import PasswordResetToken, User as PgUser, UserSession as PgUserSession
+from db.models import PasswordResetToken, TrustedDevice, User as PgUser, UserSession as PgUserSession
 from db.repository import PostgresRepository
 from rag.product_questionnaire import build_questionnaire
 from whatsapp_flow_endpoint import process_encrypted_request
@@ -1300,6 +1300,206 @@ def require_application_access(
     )
 
 # Request models
+
+# Stage 2.18: browser-device recognition. This cookie is a recognition signal,
+# not a substitute for password, MFA, or account-recovery verification.
+_DEVICE_COOKIE_NAME = "isense_device"
+_DEVICE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365
+
+
+def _device_label(user_agent: str) -> str:
+    ua = (user_agent or "").lower()
+    if "edg/" in ua:
+        browser = "Microsoft Edge"
+    elif "chrome/" in ua and "chromium" not in ua:
+        browser = "Chrome"
+    elif "firefox/" in ua:
+        browser = "Firefox"
+    elif "safari/" in ua and "chrome/" not in ua:
+        browser = "Safari"
+    else:
+        browser = "Unknown browser"
+
+    if "windows" in ua:
+        platform = "Windows"
+    elif "mac os" in ua or "macintosh" in ua:
+        platform = "macOS"
+    elif "android" in ua:
+        platform = "Android"
+    elif "iphone" in ua or "ipad" in ua:
+        platform = "iOS"
+    elif "linux" in ua:
+        platform = "Linux"
+    else:
+        platform = "Unknown device"
+    return f"{browser} on {platform}"[:160]
+
+
+def _set_device_cookie(response: Response, request: Request, raw_token: str) -> None:
+    response.set_cookie(
+        key=_DEVICE_COOKIE_NAME,
+        value=raw_token,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="lax",
+        path="/",
+        max_age=_DEVICE_COOKIE_MAX_AGE,
+    )
+
+
+def _remember_login_device(user: Dict[str, Any], request: Request, response: Response) -> bool:
+    """Refresh a remembered browser or register it after successful password login."""
+    if not get_database_url():
+        return False
+
+    user_id = str(user.get("id") or "").strip()
+    role = normalize_role(user)
+    if not user_id or role not in {"manufacturer", "reviewer", "admin", "security_admin", "super_admin"}:
+        return False
+
+    raw_token = (request.cookies.get(_DEVICE_COOKIE_NAME) or "").strip()
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest() if raw_token else ""
+    user_agent = (request.headers.get("user-agent") or "")[:512]
+    ip_address = _get_client_ip(request)[:64]
+    now = datetime.now(timezone.utc)
+    recognised = False
+
+    try:
+        with get_rls_db(user_id, role) as pg_session:
+            device = None
+            if token_hash:
+                device = (
+                    pg_session.query(TrustedDevice)
+                    .filter(
+                        TrustedDevice.user_id == user_id,
+                        TrustedDevice.device_token_hash == token_hash,
+                        TrustedDevice.revoked_at.is_(None),
+                    )
+                    .with_for_update()
+                    .one_or_none()
+                )
+            if device is not None:
+                recognised = True
+                device.last_seen_at = now
+                device.last_login_at = now
+                device.last_ip = ip_address
+                device.user_agent = user_agent
+                device.device_name = _device_label(user_agent)
+            else:
+                raw_token = secrets.token_urlsafe(32)
+                new_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+                pg_session.add(
+                    TrustedDevice(
+                        id=f"dev-{uuid.uuid4().hex}",
+                        user_id=user_id,
+                        device_token_hash=new_hash,
+                        device_name=_device_label(user_agent),
+                        user_agent=user_agent,
+                        last_ip=ip_address,
+                        created_at=now,
+                        last_seen_at=now,
+                        last_login_at=now,
+                    )
+                )
+                _set_device_cookie(response, request, raw_token)
+        return recognised
+    except Exception:
+        logger.exception("Trusted-device recognition could not be persisted for user %s.", user_id)
+        return False
+
+
+@app.get("/api/devices")
+def list_trusted_devices(
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if not get_database_url():
+        raise HTTPException(status_code=503, detail="Device management requires the configured PostgreSQL database.")
+
+    user_id = str(current_user.get("id") or "")
+    role = normalize_role(current_user)
+    raw_token = (request.cookies.get(_DEVICE_COOKIE_NAME) or "").strip()
+    current_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest() if raw_token else ""
+    try:
+        with get_rls_db(user_id, role) as pg_session:
+            rows = (
+                pg_session.query(TrustedDevice)
+                .filter(TrustedDevice.user_id == user_id, TrustedDevice.revoked_at.is_(None))
+                .order_by(TrustedDevice.last_seen_at.desc())
+                .limit(50)
+                .all()
+            )
+            return {
+                "devices": [
+                    {
+                        "id": row.id,
+                        "deviceName": row.device_name,
+                        "lastIp": row.last_ip,
+                        "createdAt": row.created_at.isoformat() if row.created_at else None,
+                        "lastSeenAt": row.last_seen_at.isoformat() if row.last_seen_at else None,
+                        "lastLoginAt": row.last_login_at.isoformat() if row.last_login_at else None,
+                        "currentDevice": bool(current_hash and hmac.compare_digest(row.device_token_hash, current_hash)),
+                    }
+                    for row in rows
+                ]
+            }
+    except Exception:
+        logger.exception("Trusted-device listing failed for user %s.", user_id)
+        raise HTTPException(status_code=503, detail="Unable to load trusted devices. Please try again.")
+
+
+@app.delete("/api/devices/{device_id}")
+def revoke_trusted_device(
+    device_id: str,
+    request: Request,
+    response: Response,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if not get_database_url():
+        raise HTTPException(status_code=503, detail="Device management requires the configured PostgreSQL database.")
+
+    user_id = str(current_user.get("id") or "")
+    role = normalize_role(current_user)
+    raw_token = (request.cookies.get(_DEVICE_COOKIE_NAME) or "").strip()
+    current_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest() if raw_token else ""
+    try:
+        with get_rls_db(user_id, role) as pg_session:
+            device = (
+                pg_session.query(TrustedDevice)
+                .filter(TrustedDevice.id == device_id, TrustedDevice.user_id == user_id, TrustedDevice.revoked_at.is_(None))
+                .with_for_update()
+                .one_or_none()
+            )
+            if device is None:
+                raise HTTPException(status_code=404, detail="Device not found.")
+            device.revoked_at = datetime.now(timezone.utc)
+            is_current = bool(current_hash and hmac.compare_digest(device.device_token_hash, current_hash))
+        if is_current:
+            response.delete_cookie(
+                key=_DEVICE_COOKIE_NAME,
+                path="/",
+                samesite="lax",
+                secure=_is_https_request(request),
+            )
+        _record_audit_log(
+            actor=current_user,
+            action="trusted_device_revoked",
+            target_type="device",
+            target_id=device_id,
+            outcome="success",
+            request=request,
+        )
+        return {"message": "Device removed from trusted devices.", "currentDevice": is_current}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Trusted-device revocation failed for user %s.", user_id)
+        raise HTTPException(status_code=503, detail="Unable to revoke this device. Please try again.")
+
 class LoginRequest(BaseModel):
     email: str
     password: Optional[str] = None
@@ -2113,6 +2313,17 @@ def login(payload: LoginRequest, request: Request, response: Response):
         raise HTTPException(
             status_code=503,
             detail="Service temporarily unavailable. Please try again later.",
+        )
+    recognised_device = _remember_login_device(user, request, response)
+    if not recognised_device:
+        _record_audit_log(
+            actor=user,
+            action="new_device_login",
+            target_type="user",
+            target_id=user["id"],
+            outcome="success",
+            details={"ip": client_ip, "device": _device_label(request.headers.get("user-agent", ""))},
+            request=request,
         )
     _set_auth_cookies(response, request, token)
 
