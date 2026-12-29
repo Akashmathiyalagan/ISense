@@ -139,3 +139,11 @@ def test_device_recognition_does_not_work_without_database(monkeypatch):
 
     assert recognised is False
     assert "set-cookie" not in response.headers
+
+
+
+def test_ip_network_risk_signal_ignores_host_changes_within_same_subnet():
+    assert main._same_ip_network("192.0.2.10", "192.0.2.220") is True
+    assert main._same_ip_network("192.0.2.10", "192.0.3.10") is False
+    assert main._same_ip_network("2001:db8:abcd:1::1", "2001:db8:abcd:1::9") is True
+    assert main._same_ip_network("2001:db8:abcd:1::1", "2001:db8:abcd:2::1") is False
