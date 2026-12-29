@@ -69,7 +69,8 @@ from notification_orchestrator import (
     process_pending_deliveries,
     schedule_delivery_drain,
 )
-from db.models import PasswordResetToken, TrustedDevice, User as PgUser, UserSession as PgUserSession
+from db.models import AccountSecurity, LoginChallenge, PasswordResetToken, TrustedDevice, User as PgUser, UserSession as PgUserSession
+from account_security import (consume_recovery_code, decrypt_totp_secret, encrypt_totp_secret, generate_recovery_codes, generate_totp_secret, hash_recovery_code, totp_uri, verify_totp)
 from db.repository import PostgresRepository
 from rag.product_questionnaire import build_questionnaire
 from whatsapp_flow_endpoint import process_encrypted_request
@@ -1347,6 +1348,124 @@ def _set_device_cookie(response: Response, request: Request, raw_token: str) -> 
     )
 
 
+
+def _is_trusted_device(user: Dict[str, Any], request: Request) -> bool:
+    if not get_database_url():
+        return False
+    raw_token = (request.cookies.get(_DEVICE_COOKIE_NAME) or "").strip()
+    if not raw_token:
+        return False
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    user_id, role = str(user.get("id") or ""), normalize_role(user)
+    try:
+        with get_rls_db(user_id, role) as pg_session:
+            return pg_session.query(TrustedDevice).filter(
+                TrustedDevice.user_id == user_id,
+                TrustedDevice.device_token_hash == token_hash,
+                TrustedDevice.revoked_at.is_(None),
+            ).first() is not None
+    except Exception:
+        logger.exception("Trusted-device lookup failed for user %s.", user_id)
+        return False
+
+
+def _create_login_challenge(user: Dict[str, Any], request: Request, challenge_type: str) -> Dict[str, Any]:
+    if not get_database_url():
+        raise HTTPException(status_code=503, detail="Secure login verification requires the configured PostgreSQL database.")
+    raw_challenge = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_challenge.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    otp = f"{secrets.randbelow(900000) + 100000}" if challenge_type == "email" else None
+    otp_salt = secrets.token_hex(16) if otp else None
+    otp_hash = hashlib.pbkdf2_hmac("sha256", otp.encode("utf-8"), bytes.fromhex(otp_salt), 120_000).hex() if otp and otp_salt else None
+    raw_device = (request.cookies.get(_DEVICE_COOKIE_NAME) or "").strip()
+    device_hash = hashlib.sha256(raw_device.encode("utf-8")).hexdigest() if raw_device else None
+    user_id, role = str(user["id"]), normalize_role(user)
+    challenge = LoginChallenge(
+        token_hash=token_hash,
+        user_id=user_id,
+        challenge_type=challenge_type,
+        otp_hash=otp_hash,
+        otp_salt=otp_salt,
+        device_token_hash=device_hash,
+        user_agent=(request.headers.get("user-agent") or "")[:512],
+        ip_address=_get_client_ip(request)[:64],
+        expires_at=now + timedelta(minutes=10),
+        attempts=0,
+        max_attempts=5,
+    )
+    try:
+        with get_rls_db(user_id, role) as pg_session:
+            pg_session.add(challenge)
+    except Exception:
+        logger.exception("Could not persist login verification challenge for %s.", user_id)
+        raise HTTPException(status_code=503, detail="Unable to start secure login verification. Please try again.")
+    if otp:
+        try:
+            send_email_otp(
+                recipient=user.get("email", ""),
+                otp=otp,
+                purpose="LOGIN_VERIFICATION",
+                full_name=user.get("fullName"),
+            )
+        except Exception:
+            try:
+                with get_rls_db(user_id, role) as pg_session:
+                    row = pg_session.get(LoginChallenge, token_hash)
+                    if row:
+                        pg_session.delete(row)
+            except Exception:
+                logger.exception("Could not clean up undelivered login challenge.")
+            raise HTTPException(status_code=502, detail="Unable to send the login verification code. Please try again.")
+    return {
+        "mfaRequired": True,
+        "challengeToken": raw_challenge,
+        "challengeType": challenge_type,
+        "message": "Enter the verification code to complete sign-in.",
+    }
+
+
+def _bind_session_to_device(session_id: str, user_id: str, role: str, device_id: Optional[str]) -> None:
+    if not get_database_url() or not device_id:
+        return
+    try:
+        with get_rls_db(user_id, role) as pg_session:
+            session_row = pg_session.get(PgUserSession, session_id)
+            if session_row and session_row.user_id == user_id:
+                session_row.device_id = device_id
+    except Exception:
+        logger.exception("Could not bind login session to trusted device for user %s.", user_id)
+
+
+def _remember_and_bind_login_device(user: Dict[str, Any], request: Request, response: Response, session_id: str) -> bool:
+    recognised = _remember_login_device(user, request, response)
+    raw_token = (request.cookies.get(_DEVICE_COOKIE_NAME) or "").strip()
+    if response.headers.get("set-cookie") and "isense_device=" in response.headers.get("set-cookie", ""):
+        raw_token = response.headers["set-cookie"].split("isense_device=", 1)[1].split(";", 1)[0]
+    if get_database_url() and raw_token:
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        try:
+            with get_rls_db(str(user["id"]), normalize_role(user)) as pg_session:
+                device = pg_session.query(TrustedDevice).filter(
+                    TrustedDevice.user_id == str(user["id"]),
+                    TrustedDevice.device_token_hash == token_hash,
+                    TrustedDevice.revoked_at.is_(None),
+                ).one_or_none()
+                if device:
+                    _bind_session_to_device(session_id, str(user["id"]), normalize_role(user), device.id)
+                    if not recognised:
+                        _emit_user_notification(
+                            recipient_user_id=str(user["id"]),
+                            event_type="security_new_device_login",
+                            title="New device signed in to ISense",
+                            message=f"A new sign-in was recorded from {device.device_name}. If this was not you, review your account security and sign out other sessions.",
+                            link_url="/settings?section=security",
+                            idempotency_key=f"security-new-device:{session_id}",
+                        )
+        except Exception:
+            logger.exception("Could not complete device/session binding for user %s.", user.get("id"))
+    return recognised
+
 def _remember_login_device(user: Dict[str, Any], request: Request, response: Response) -> bool:
     """Refresh a remembered browser or register it after successful password login."""
     if not get_database_url():
@@ -1406,6 +1525,253 @@ def _remember_login_device(user: Dict[str, Any], request: Request, response: Res
     except Exception:
         logger.exception("Trusted-device recognition could not be persisted for user %s.", user_id)
         return False
+
+
+@app.post("/api/auth/login/verify")
+def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, response: Response):
+    raw = payload.challengeToken.strip()
+    token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    # Resolve owner from the challenge without exposing account existence.
+    try:
+        with get_db() as pg_session:
+            challenge_stub = pg_session.get(LoginChallenge, token_hash)
+            if not challenge_stub:
+                raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
+            user_id = challenge_stub.user_id
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Login challenge lookup failed.")
+        raise HTTPException(status_code=503, detail="Unable to verify sign-in. Please try again.")
+    user = users_db.get(user_id)
+    if not user:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
+
+    now = datetime.now(timezone.utc)
+    accepted = False
+    challenge_error = False
+    try:
+        with get_rls_db(user_id, normalize_role(user)) as pg_session:
+            challenge = pg_session.query(LoginChallenge).filter(
+                LoginChallenge.token_hash == token_hash,
+                LoginChallenge.user_id == user_id,
+            ).with_for_update().one_or_none()
+            if not challenge or challenge.consumed_at is not None or challenge.expires_at <= now or challenge.attempts >= challenge.max_attempts:
+                challenge_error = True
+            else:
+                challenge.attempts += 1
+                if challenge.challenge_type == "email":
+                    candidate = hashlib.pbkdf2_hmac(
+                        "sha256",
+                        payload.code.strip().encode("utf-8"),
+                        bytes.fromhex(challenge.otp_salt or ""),
+                        120_000,
+                    ).hex()
+                    accepted = bool(challenge.otp_hash and hmac.compare_digest(candidate, challenge.otp_hash))
+                else:
+                    security = pg_session.get(AccountSecurity, user_id)
+                    if security and security.totp_enabled and security.totp_secret_enc:
+                        secret = decrypt_totp_secret(security.totp_secret_enc)
+                        accepted = verify_totp(secret, payload.code)
+                        if not accepted:
+                            consumed, remaining = consume_recovery_code(payload.code, security.recovery_codes_json or [])
+                            if consumed:
+                                security.recovery_codes_json = remaining
+                                accepted = True
+                if accepted:
+                    challenge.consumed_at = now
+    except Exception:
+        logger.exception("Login MFA verification failed for user %s.", user_id)
+        raise HTTPException(status_code=503, detail="Unable to verify sign-in. Please try again.")
+
+    if challenge_error:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification challenge.")
+    if not accepted:
+        _record_audit_log(
+            actor=user,
+            action="login_step_up_failed",
+            target_type="user",
+            target_id=user_id,
+            outcome="failure",
+            request=request,
+        )
+        raise HTTPException(status_code=401, detail="Verification code is incorrect or expired.")
+
+    client_ip = _get_client_ip(request)
+    token, session_id = create_access_token(user_id)
+    sessions_db[session_id] = user_id
+    try:
+        save_state_strict()
+    except Exception:
+        sessions_db.pop(session_id, None)
+        raise critical_persistence_error()
+    recognised = _remember_and_bind_login_device(user, request, response, session_id)
+    if not recognised:
+        _record_audit_log(
+            actor=user,
+            action="new_device_login",
+            target_type="user",
+            target_id=user_id,
+            outcome="success",
+            details={"ip": client_ip, "device": _device_label(request.headers.get("user-agent", ""))},
+            request=request,
+        )
+    _record_audit_log(
+        actor=user,
+        action="login_success_after_step_up",
+        target_type="session",
+        target_id=session_id,
+        outcome="success",
+        details={"ip": client_ip, "verificationMethod": "totp_or_email"},
+        request=request,
+    )
+    _set_auth_cookies(response, request, token)
+    return {"user": sanitize_user(user), "token": token}
+
+
+@app.get("/api/security/totp/status")
+def totp_status(current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user)):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    uid, role = str(current_user["id"]), normalize_role(current_user)
+    try:
+        with get_rls_db(uid, role) as pg_session:
+            record = pg_session.get(AccountSecurity, uid)
+            return {"enabled": bool(record and record.totp_enabled), "recoveryCodesRemaining": len(record.recovery_codes_json or []) if record else 0}
+    except Exception:
+        logger.exception("TOTP status lookup failed for %s.", uid)
+        raise HTTPException(status_code=503, detail="Unable to load two-step verification status.")
+
+
+@app.post("/api/security/totp/setup")
+def setup_totp(
+    payload: MfaDisableRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if not verify_password(payload.currentPassword, current_user.get("passwordHash", "")):
+        raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    uid, role = str(current_user["id"]), normalize_role(current_user)
+    try:
+        secret = generate_totp_secret()
+        encrypted = encrypt_totp_secret(secret)
+        with get_rls_db(uid, role) as pg_session:
+            record = pg_session.get(AccountSecurity, uid)
+            if record is None:
+                record = AccountSecurity(user_id=uid)
+                pg_session.add(record)
+            if record.totp_enabled:
+                raise HTTPException(status_code=409, detail="Authenticator verification is already enabled.")
+            record.pending_totp_secret_enc = encrypted
+        return {"secret": secret, "otpauthUri": totp_uri(secret, current_user.get("email", "")), "message": "Add this account to your authenticator app, then verify a code to enable two-step verification."}
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception:
+        logger.exception("TOTP setup failed for %s.", uid)
+        raise HTTPException(status_code=503, detail="Unable to start authenticator setup.")
+
+
+@app.post("/api/security/totp/enable")
+def enable_totp(
+    payload: MfaCodeRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    uid, role = str(current_user["id"]), normalize_role(current_user)
+    codes: List[str] = []
+    try:
+        with get_rls_db(uid, role) as pg_session:
+            record = pg_session.get(AccountSecurity, uid)
+            if not record or not record.pending_totp_secret_enc:
+                raise HTTPException(status_code=409, detail="Start authenticator setup before enabling it.")
+            secret = decrypt_totp_secret(record.pending_totp_secret_enc)
+            if not verify_totp(secret, payload.code):
+                raise HTTPException(status_code=400, detail="Authenticator code is incorrect.")
+            codes = generate_recovery_codes()
+            record.totp_secret_enc = record.pending_totp_secret_enc
+            record.pending_totp_secret_enc = None
+            record.totp_enabled = True
+            record.recovery_codes_json = [hash_recovery_code(code) for code in codes]
+        _record_audit_log(actor=current_user, action="totp_enabled", target_type="user", target_id=uid, outcome="success")
+        return {"enabled": True, "recoveryCodes": codes}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("TOTP enable failed for %s.", uid)
+        raise HTTPException(status_code=503, detail="Unable to enable authenticator verification.")
+
+
+@app.post("/api/security/totp/disable")
+def disable_totp(
+    payload: MfaDisableRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if not verify_password(payload.currentPassword, current_user.get("passwordHash", "")):
+        raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    uid, role = str(current_user["id"]), normalize_role(current_user)
+    try:
+        with get_rls_db(uid, role) as pg_session:
+            record = pg_session.get(AccountSecurity, uid)
+            if not record or not record.totp_enabled or not record.totp_secret_enc:
+                raise HTTPException(status_code=409, detail="Two-step verification is not enabled.")
+            secret = decrypt_totp_secret(record.totp_secret_enc)
+            if not verify_totp(secret, payload.code):
+                raise HTTPException(status_code=400, detail="Authenticator code is incorrect.")
+            record.totp_enabled = False
+            record.totp_secret_enc = None
+            record.pending_totp_secret_enc = None
+            record.recovery_codes_json = []
+        _record_audit_log(actor=current_user, action="totp_disabled", target_type="user", target_id=uid, outcome="success")
+        return {"enabled": False}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("TOTP disable failed for %s.", uid)
+        raise HTTPException(status_code=503, detail="Unable to disable authenticator verification.")
+
+
+@app.post("/api/security/totp/recovery-codes")
+def regenerate_recovery_codes(
+    payload: MfaCodeRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    uid, role = str(current_user["id"]), normalize_role(current_user)
+    codes: List[str] = []
+    try:
+        with get_rls_db(uid, role) as pg_session:
+            record = pg_session.get(AccountSecurity, uid)
+            if not record or not record.totp_enabled or not record.totp_secret_enc:
+                raise HTTPException(status_code=409, detail="Enable two-step verification first.")
+            secret = decrypt_totp_secret(record.totp_secret_enc)
+            if not verify_totp(secret, payload.code):
+                raise HTTPException(status_code=400, detail="Authenticator code is incorrect.")
+            codes = generate_recovery_codes()
+            record.recovery_codes_json = [hash_recovery_code(code) for code in codes]
+        _record_audit_log(actor=current_user, action="totp_recovery_codes_regenerated", target_type="user", target_id=uid, outcome="success")
+        return {"recoveryCodes": codes}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Recovery-code regeneration failed for %s.", uid)
+        raise HTTPException(status_code=503, detail="Unable to regenerate recovery codes.")
+
+
+@app.get("/api/security/activity")
+def get_security_activity(
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_auth_user),
+):
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    result = audit_store.query_events(actor=str(current_user["id"]), category="auth", page=1, page_size=50)
+    return {"events": result.get("events", []), "total": result.get("total", 0)}
 
 
 @app.get("/api/devices")
@@ -1499,6 +1865,20 @@ def revoke_trusted_device(
     except Exception:
         logger.exception("Trusted-device revocation failed for user %s.", user_id)
         raise HTTPException(status_code=503, detail="Unable to revoke this device. Please try again.")
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=32)
+
+
+class MfaDisableRequest(BaseModel):
+    currentPassword: str
+    code: str = Field(min_length=6, max_length=32)
+
+
+class LoginMfaVerifyRequest(BaseModel):
+    challengeToken: str = Field(min_length=20, max_length=256)
+    code: str = Field(min_length=6, max_length=32)
+
 
 class LoginRequest(BaseModel):
     email: str
@@ -2278,6 +2658,30 @@ def login(payload: LoginRequest, request: Request, response: Response):
         save_state()
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
+    # Step-up verification: every unrecognised browser must prove account control.
+    # Accounts with TOTP enabled use their authenticator; otherwise email OTP is used.
+    if get_database_url():
+        if not _is_trusted_device(user, request):
+            challenge_type = "email"
+            try:
+                with get_rls_db(str(user["id"]), normalize_role(user)) as pg_session:
+                    account_security = pg_session.get(AccountSecurity, str(user["id"]))
+                    if account_security and account_security.totp_enabled:
+                        challenge_type = "totp"
+            except Exception:
+                logger.exception("Could not inspect MFA configuration for user %s.", user["id"])
+                raise HTTPException(status_code=503, detail="Unable to verify account security settings. Please try again.")
+            _record_audit_log(
+                actor=user,
+                action="new_device_login_challenge",
+                target_type="user",
+                target_id=user["id"],
+                outcome="success",
+                details={"ip": client_ip, "device": _device_label(request.headers.get("user-agent", ""))},
+                request=request,
+            )
+            return _create_login_challenge(user, request, challenge_type)
+
     # Upgrade old SHA-256 hashes to Argon2 after successful verification.
     if is_legacy_password_hash(password_hash):
         user["passwordHash"] = hash_password(password)
@@ -2314,7 +2718,7 @@ def login(payload: LoginRequest, request: Request, response: Response):
             status_code=503,
             detail="Service temporarily unavailable. Please try again later.",
         )
-    recognised_device = _remember_login_device(user, request, response)
+    recognised_device = _remember_and_bind_login_device(user, request, response, session_id)
     if not recognised_device:
         _record_audit_log(
             actor=user,
