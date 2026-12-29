@@ -183,6 +183,7 @@ export const Settings: React.FC = () => {
   const [passkeyPassword, setPasskeyPassword] = useState('');
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [passkeyError, setPasskeyError] = useState('');
+  const [passkeyMessage, setPasskeyMessage] = useState('');
 
 
 
@@ -419,7 +420,7 @@ export const Settings: React.FC = () => {
     try {
       const result = await authApi.registerPasskey(passkeyPassword);
       setPasskeyPassword('');
-      setMfaMessage(result.message);
+      setPasskeyMessage(result.message);
       setPasskeys(await authApi.listPasskeys());
     } catch (err) {
       setPasskeyError(err instanceof Error ? err.message : 'Unable to register passkey.');
@@ -434,6 +435,7 @@ export const Settings: React.FC = () => {
     try {
       await authApi.deletePasskey(id, passkeyPassword);
       setPasskeyPassword('');
+      setPasskeyMessage('Passkey removed.');
       setPasskeys((items) => items.filter((item) => item.id !== id));
     } catch (err) {
       setPasskeyError(err instanceof Error ? err.message : 'Unable to remove passkey.');
@@ -1215,6 +1217,7 @@ export const Settings: React.FC = () => {
                       <p className="text-slate-500 mt-0.5">Register a device passkey for phishing-resistant sign-in using your device's screen lock, fingerprint or security key.</p>
                     </div>
                     {passkeyError && <p role="alert" className="text-xs text-rose-700">{passkeyError}</p>}
+                    {passkeyMessage && <p className="text-xs text-emerald-700">{passkeyMessage}</p>}
                     <label className="block text-xs font-medium text-slate-700">Confirm your password to manage passkeys</label>
                     <PasswordInput value={passkeyPassword} onChange={setPasskeyPassword} placeholder="Current password" ariaLabel="Current password for passkey management" />
                     <Button type="button" size="sm" isLoading={passkeyBusy} disabled={!passkeyPassword} onClick={handleRegisterPasskey}>Register this device as a passkey</Button>
