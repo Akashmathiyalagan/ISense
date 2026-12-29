@@ -18,7 +18,8 @@ A browser cookie is a remembered-browser signal, not cryptographic proof of a ph
 ### 2. New-device step-up verification
 
 After a valid password:
-- A recognised browser can continue through the normal session flow.
+- A recognised browser on the same network can continue through the normal session flow.
+- A recognised browser arriving from a materially different network (IPv4 /24 or IPv6 /64 prefix change) must complete step-up verification; this is a risk signal, not a permanent block.
 - An unrecognised browser must complete a second step before a session is created.
 - If TOTP is enabled, the user enters an authenticator code or one unused recovery code.
 - Otherwise, ISense sends a short-lived email OTP to the registered address.
