@@ -7,6 +7,18 @@ export interface LoginPayload {
   isWhatsAppLogin?: boolean;
 }
 
+export interface LoginMfaRequired {
+  mfaRequired: true;
+  challengeToken: string;
+  challengeType: 'totp' | 'email';
+  message: string;
+}
+
+export interface LoginMfaVerified {
+  user: User;
+  token: string;
+}
+
 export interface RegisterPayload {
   fullName: string;
   email: string;
@@ -59,9 +71,9 @@ export interface PendingRegistrationState {
 }
 
 export const authApi = {
-  login: async (credentials: LoginPayload): Promise<AuthResponse> => {
+  login: async (credentials: LoginPayload): Promise<AuthResponse | LoginMfaRequired> => {
     try {
-      const response = await apiClient.post<AuthResponse>(
+      const response = await apiClient.post<AuthResponse | LoginMfaRequired>(
         '/api/auth/login',
         credentials
       );
@@ -72,6 +84,64 @@ export const authApi = {
       enriched.isNetworkError = !err?.response;
       throw enriched;
     }
+  },
+
+  verifyLoginChallenge: async (challengeToken: string, code: string): Promise<LoginMfaVerified> => {
+    try {
+      const response = await apiClient.post<LoginMfaVerified>('/api/auth/login/verify', {
+        challengeToken,
+        code,
+      });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to verify sign-in.'));
+    }
+  },
+
+  getTotpStatus: async (): Promise<{ enabled: boolean; recoveryCodesRemaining: number }> => {
+    const response = await apiClient.get('/api/security/totp/status');
+    return response.data;
+  },
+
+  setupTotp: async (currentPassword: string): Promise<{ secret: string; otpauthUri: string; message: string }> => {
+    try {
+      const response = await apiClient.post('/api/security/totp/setup', { currentPassword });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to start authenticator setup.'));
+    }
+  },
+
+  enableTotp: async (code: string): Promise<{ enabled: boolean; recoveryCodes: string[] }> => {
+    try {
+      const response = await apiClient.post('/api/security/totp/enable', { code });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to enable two-step verification.'));
+    }
+  },
+
+  disableTotp: async (currentPassword: string, code: string): Promise<{ enabled: boolean }> => {
+    try {
+      const response = await apiClient.post('/api/security/totp/disable', { currentPassword, code });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to disable two-step verification.'));
+    }
+  },
+
+  regenerateRecoveryCodes: async (code: string): Promise<{ recoveryCodes: string[] }> => {
+    try {
+      const response = await apiClient.post('/api/security/totp/recovery-codes', { code });
+      return response.data;
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to regenerate recovery codes.'));
+    }
+  },
+
+  getSecurityActivity: async (): Promise<{ events: Array<Record<string, unknown>>; total: number }> => {
+    const response = await apiClient.get('/api/security/activity');
+    return response.data;
   },
 
   register: async (payload: RegisterPayload): Promise<AuthResponse> => {
