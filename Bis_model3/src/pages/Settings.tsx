@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { PageHeader } from '../components/layout/PageHeader';
 import { Button } from '../components/common/Button';
 import { apiClient, handleApiError } from '../services/api';
+import { authApi } from '../services/authApi';
 import { notificationApi, NotificationCapabilities } from '../services/notificationApi';
 import { useAuth } from '../hooks/useAuth';
 import { CountryPhoneInput } from '../components/common/CountryPhoneInput';
@@ -154,6 +155,38 @@ export const Settings: React.FC = () => {
   const [pwdBusy, setPwdBusy] = useState(false);
   const [resetEmailBusy, setResetEmailBusy] = useState(false);
 
+  // Stage 2.18: remembered browser/device inventory.
+  const [trustedDevices, setTrustedDevices] = useState<Array<{
+    id: string;
+    deviceName: string;
+    lastIp?: string | null;
+    lastSeenAt?: string | null;
+    lastLoginAt?: string | null;
+    currentDevice: boolean;
+  }>>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState("");
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
+
+  const [totpEnabled, setTotpEnabled] = useState(false);
+  const [recoveryCodesRemaining, setRecoveryCodesRemaining] = useState(0);
+  const [mfaPassword, setMfaPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaSecret, setMfaSecret] = useState('');
+  const [mfaSetupBusy, setMfaSetupBusy] = useState(false);
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState('');
+  const [mfaMessage, setMfaMessage] = useState('');
+  const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[]>([]);
+  const [securityEvents, setSecurityEvents] = useState<Array<Record<string, unknown>>>([]);
+  const [passkeys, setPasskeys] = useState<Array<{ id: string; deviceName: string; createdAt: string; lastUsedAt?: string | null }>>([]);
+  const [passkeyPassword, setPasskeyPassword] = useState('');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState('');
+  const [passkeyMessage, setPasskeyMessage] = useState('');
+
+
+
   // Notifications & Preferences state
   const [notifications, setNotifications] = useState({
     inAppNotifications: true,
@@ -268,6 +301,161 @@ export const Settings: React.FC = () => {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (activeSection !== 'security') return;
+    let active = true;
+    authApi.getTotpStatus()
+      .then((status) => {
+        if (!active) return;
+        setTotpEnabled(status.enabled);
+        setRecoveryCodesRemaining(status.recoveryCodesRemaining);
+      })
+      .catch((err) => { if (active) setMfaError(err instanceof Error ? err.message : 'Unable to load MFA status.'); });
+    authApi.getSecurityActivity()
+      .then((result) => { if (active) setSecurityEvents(result.events || []); })
+      .catch(() => { if (active) setSecurityEvents([]); });
+    authApi.listPasskeys()
+      .then((items) => { if (active) setPasskeys(items); })
+      .catch((err) => { if (active) setPasskeyError(err instanceof Error ? err.message : 'Unable to load passkeys.'); });
+    return () => { active = false; };
+  }, [activeSection]);
+
+  const handleStartTotpSetup = async () => {
+    setMfaError('');
+    setMfaMessage('');
+    setMfaSetupBusy(true);
+    try {
+      const result = await authApi.setupTotp(mfaPassword);
+      setMfaSecret(result.secret);
+      setMfaMessage('Add this secret to Google Authenticator, Microsoft Authenticator or another TOTP app, then enter the current six-digit code below.');
+      setMfaPassword('');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to start setup.');
+    } finally {
+      setMfaSetupBusy(false);
+    }
+  };
+
+  const handleEnableTotp = async () => {
+    setMfaBusy(true);
+    setMfaError('');
+    try {
+      const result = await authApi.enableTotp(mfaCode);
+      setTotpEnabled(true);
+      setRecoveryCodesRemaining(result.recoveryCodes.length);
+      setNewRecoveryCodes(result.recoveryCodes);
+      setMfaCode('');
+      setMfaSecret('');
+      setMfaMessage('Two-step verification is enabled. Save these recovery codes now; they will not be shown again.');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to enable two-step verification.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async () => {
+    setMfaBusy(true);
+    setMfaError('');
+    try {
+      await authApi.disableTotp(mfaPassword, mfaCode);
+      setTotpEnabled(false);
+      setRecoveryCodesRemaining(0);
+      setNewRecoveryCodes([]);
+      setMfaPassword('');
+      setMfaCode('');
+      setMfaMessage('Two-step verification has been disabled.');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to disable two-step verification.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleRegenerateRecoveryCodes = async () => {
+    setMfaBusy(true);
+    setMfaError('');
+    try {
+      const result = await authApi.regenerateRecoveryCodes(mfaCode);
+      setNewRecoveryCodes(result.recoveryCodes);
+      setRecoveryCodesRemaining(result.recoveryCodes.length);
+      setMfaCode('');
+      setMfaMessage('New recovery codes generated. Previous codes are no longer valid.');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Unable to regenerate recovery codes.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeSection !== 'security') return;
+    let active = true;
+    setDevicesLoading(true);
+    setDevicesError('');
+    apiClient.get<{ devices: Array<{
+      id: string;
+      deviceName: string;
+      lastIp?: string | null;
+      lastSeenAt?: string | null;
+      lastLoginAt?: string | null;
+      currentDevice: boolean;
+    }> }>('/api/devices')
+      .then((res) => {
+        if (active) setTrustedDevices(res.data.devices || []);
+      })
+      .catch((err) => {
+        if (active) setDevicesError(handleApiError(err));
+      })
+      .finally(() => {
+        if (active) setDevicesLoading(false);
+      });
+    return () => { active = false; };
+  }, [activeSection]);
+
+  const handleRegisterPasskey = async () => {
+    setPasskeyError('');
+    setPasskeyBusy(true);
+    try {
+      const result = await authApi.registerPasskey(passkeyPassword);
+      setPasskeyPassword('');
+      setPasskeyMessage(result.message);
+      setPasskeys(await authApi.listPasskeys());
+    } catch (err) {
+      setPasskeyError(err instanceof Error ? err.message : 'Unable to register passkey.');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleRemovePasskey = async (id: string) => {
+    setPasskeyError('');
+    setPasskeyBusy(true);
+    try {
+      await authApi.deletePasskey(id, passkeyPassword);
+      setPasskeyPassword('');
+      setPasskeyMessage('Passkey removed.');
+      setPasskeys((items) => items.filter((item) => item.id !== id));
+    } catch (err) {
+      setPasskeyError(err instanceof Error ? err.message : 'Unable to remove passkey.');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setRevokingDeviceId(deviceId);
+    setDevicesError('');
+    try {
+      await apiClient.delete(`/api/devices/${encodeURIComponent(deviceId)}`);
+      setTrustedDevices((items) => items.filter((item) => item.id !== deviceId));
+    } catch (err) {
+      setDevicesError(handleApiError(err));
+    } finally {
+      setRevokingDeviceId(null);
+    }
+  };
 
   useEffect(() => {
     const syncConsent = () => {
@@ -945,6 +1133,158 @@ export const Settings: React.FC = () => {
                       </span>
                     </div>
                   </div>
+
+                  <section className="space-y-3 pt-4 border-t border-slate-200">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">Two-step verification</h3>
+                      <p className="text-slate-500 mt-0.5">
+                        Use an authenticator app to verify sign-ins from new devices. Recovery codes help when your phone is unavailable.
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 p-3 space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-sm font-semibold text-slate-800">Authenticator app</span>
+                        <span className={totpEnabled ? 'text-xs font-semibold text-emerald-700' : 'text-xs text-slate-500'}>
+                          {totpEnabled ? 'Enabled' : 'Not enabled'}
+                        </span>
+                      </div>
+                      {mfaError && <p role="alert" className="text-xs text-rose-700">{mfaError}</p>}
+                      {mfaMessage && <p className="text-xs text-blue-800">{mfaMessage}</p>}
+                      {!totpEnabled && !mfaSecret && (
+                        <div className="space-y-2">
+                          <label className="block text-xs font-medium text-slate-700">Confirm your current password</label>
+                          <PasswordInput value={mfaPassword} onChange={setMfaPassword} placeholder="Current password" ariaLabel="Current password for authenticator setup" />
+                          <Button type="button" size="sm" isLoading={mfaSetupBusy} disabled={!mfaPassword} onClick={handleStartTotpSetup}>
+                            Set up authenticator
+                          </Button>
+                        </div>
+                      )}
+                      {!totpEnabled && mfaSecret && (
+                        <div className="space-y-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">Manual setup key</label>
+                            <code className="block break-all rounded bg-slate-100 p-3 text-sm select-all">{mfaSecret}</code>
+                            <p className="mt-1 text-[11px] text-slate-500">In your authenticator app, choose Add account → Enter setup key. Account: {profile.email}. Type: Time based (TOTP).</p>
+                          </div>
+                          <label className="block text-xs font-medium text-slate-700">Enter the 6-digit authenticator code</label>
+                          <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" maxLength={6} className="w-full max-w-xs rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="000000" />
+                          <Button type="button" size="sm" isLoading={mfaBusy} disabled={mfaCode.length !== 6} onClick={handleEnableTotp}>Verify and enable</Button>
+                        </div>
+                      )}
+                      {totpEnabled && (
+                        <div className="space-y-2">
+                          <p className="text-xs text-slate-600">{recoveryCodesRemaining} recovery code(s) remaining.</p>
+                          <label className="block text-xs font-medium text-slate-700">Authenticator code</label>
+                          <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} inputMode="numeric" maxLength={32} className="w-full max-w-xs rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="Authenticator or recovery code" />
+                          <label className="block text-xs font-medium text-slate-700">Current password to disable MFA</label>
+                          <PasswordInput value={mfaPassword} onChange={setMfaPassword} placeholder="Current password" ariaLabel="Current password to disable two-step verification" />
+                          <div className="flex flex-wrap gap-2">
+                            <Button type="button" size="sm" variant="outline" isLoading={mfaBusy} disabled={mfaCode.length !== 6 && mfaCode.length !== 10} onClick={handleRegenerateRecoveryCodes}>Generate new recovery codes</Button>
+                            <Button type="button" size="sm" variant="outline" isLoading={mfaBusy} disabled={!mfaPassword || (mfaCode.length !== 6 && mfaCode.length !== 10)} onClick={handleDisableTotp}>Disable two-step verification</Button>
+                          </div>
+                        </div>
+                      )}
+                      {newRecoveryCodes.length > 0 && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+                          <p className="text-xs font-semibold text-amber-900 mb-2">Save these one-time recovery codes securely</p>
+                          <div className="grid grid-cols-2 gap-2 font-mono text-xs text-slate-800">
+                            {newRecoveryCodes.map((code) => <span key={code}>{code}</span>)}
+                          </div>
+                          <button type="button" className="mt-3 text-xs font-semibold text-blue-700 hover:underline" onClick={() => navigator.clipboard?.writeText(newRecoveryCodes.join('\n'))}>Copy recovery codes</button>
+                        </div>
+                      )}
+                    </div>
+                  </section>
+
+                  <section className="space-y-2 pt-4 border-t border-slate-200">
+                    <h3 className="text-sm font-semibold text-slate-900">Recent security activity</h3>
+                    {securityEvents.length === 0 ? (
+                      <p className="text-xs text-slate-500">No recent security events are available.</p>
+                    ) : securityEvents.slice(0, 10).map((event, index) => (
+                      <div key={String(event.id || index)} className="flex items-start justify-between gap-3 border-b border-slate-100 py-2 text-xs">
+                        <div>
+                          <p className="font-medium text-slate-800">{String(event.action || 'Account activity').replaceAll('_', ' ')}</p>
+                          <p className="text-slate-500">{String(event.timestamp || '')}</p>
+                        </div>
+                        <span className="text-slate-500">{String(event.result || '')}</span>
+                      </div>
+                    ))}
+                  </section>
+
+                  <section className="space-y-3 pt-4 border-t border-slate-200">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">Passkeys</h3>
+                      <p className="text-slate-500 mt-0.5">Register a device passkey for phishing-resistant sign-in using your device's screen lock, fingerprint or security key.</p>
+                    </div>
+                    {passkeyError && <p role="alert" className="text-xs text-rose-700">{passkeyError}</p>}
+                    {passkeyMessage && <p className="text-xs text-emerald-700">{passkeyMessage}</p>}
+                    <label className="block text-xs font-medium text-slate-700">Confirm your password to manage passkeys</label>
+                    <PasswordInput value={passkeyPassword} onChange={setPasskeyPassword} placeholder="Current password" ariaLabel="Current password for passkey management" />
+                    <Button type="button" size="sm" isLoading={passkeyBusy} disabled={!passkeyPassword} onClick={handleRegisterPasskey}>Register this device as a passkey</Button>
+                    {passkeys.length === 0 ? (
+                      <p className="text-xs text-slate-500">No passkeys registered.</p>
+                    ) : passkeys.map((passkey) => (
+                      <div key={passkey.id} className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-3">
+                        <div>
+                          <p className="text-sm font-semibold text-slate-800">{passkey.deviceName}</p>
+                          <p className="text-[11px] text-slate-500">Added {new Date(passkey.createdAt).toLocaleString()}</p>
+                          {passkey.lastUsedAt && <p className="text-[11px] text-slate-500">Last used {new Date(passkey.lastUsedAt).toLocaleString()}</p>}
+                        </div>
+                        <Button type="button" size="sm" variant="outline" isLoading={passkeyBusy} disabled={!passkeyPassword} onClick={() => handleRemovePasskey(passkey.id)}>Remove</Button>
+                      </div>
+                    ))}
+                  </section>
+
+                  <section className="space-y-3 pt-4 border-t border-slate-200">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900">Your recognised devices</h3>
+                        <p className="text-slate-500 mt-0.5">
+                          Browsers that have successfully signed in to your ISense account.
+                        </p>
+                      </div>
+                      <span className="text-[11px] text-slate-500">{trustedDevices.length} device(s)</span>
+                    </div>
+                    {devicesLoading && <p className="text-slate-500">Loading devices…</p>}
+                    {devicesError && <p role="alert" className="text-amber-700">{devicesError}</p>}
+                    {!devicesLoading && !devicesError && trustedDevices.length === 0 && (
+                      <p className="rounded-lg border border-slate-200 p-3 text-slate-500">
+                        No recognised devices are recorded yet. Sign in again after the Stage 2.18 database migration is applied.
+                      </p>
+                    )}
+                    <div className="space-y-2">
+                      {trustedDevices.map((device) => (
+                        <div key={device.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-slate-200 p-3">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="font-semibold text-slate-800">{device.deviceName}</p>
+                              {device.currentDevice && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold">
+                                  This device
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-slate-500 mt-1">
+                              Last sign-in: {device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : 'Not available'}
+                              {device.lastIp ? ` · IP ${device.lastIp}` : ''}
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            isLoading={revokingDeviceId === device.id}
+                            onClick={() => handleRevokeDevice(device.id)}
+                          >
+                            Remove device
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Device recognition is an additional risk signal, not a replacement for your password or two-step verification. Forgetting a device removes its remembered-device record; it does not yet sign out sessions already active on that device.
+                    </p>
+                  </section>
 
                   <form onSubmit={handleChangePassword} className="space-y-3 pt-4 border-t border-slate-200 max-w-md">
                     <h3 className="text-sm font-semibold text-slate-900">Change Password</h3>

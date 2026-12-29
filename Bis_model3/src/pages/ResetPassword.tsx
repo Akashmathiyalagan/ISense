@@ -11,6 +11,7 @@ export const ResetPassword: React.FC = () => {
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [verificationCode, setVerificationCode] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
@@ -37,7 +38,7 @@ export const ResetPassword: React.FC = () => {
     setIsLoading(true);
 
     try {
-      await authApi.resetPassword(token, password);
+      await authApi.resetPassword(token, password, verificationCode.trim() || undefined);
       setSuccess(true);
       setPassword('');
       setConfirmPassword('');
@@ -103,6 +104,19 @@ export const ResetPassword: React.FC = () => {
                   ariaLabel="New Password"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">Use 8–128 characters.</p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Authenticator or recovery code (if enabled)</label>
+                <input
+                  value={verificationCode}
+                  onChange={(e) => setVerificationCode(e.target.value)}
+                  maxLength={32}
+                  autoComplete="one-time-code"
+                  placeholder="Leave blank if two-step verification is not enabled"
+                  className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">If your account uses an authenticator app, enter its six-digit code or one unused recovery code.</p>
               </div>
 
               <div>

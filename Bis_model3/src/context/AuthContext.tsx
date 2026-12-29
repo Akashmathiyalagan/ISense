@@ -9,6 +9,9 @@ export interface LoginResult {
   error?: string;
   status?: number;
   isNetworkError?: boolean;
+  requiresMfa?: boolean;
+  challengeToken?: string;
+  challengeType?: 'totp' | 'email';
 }
 
 interface AuthContextType {
@@ -82,6 +85,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     try {
       const response = await authApi.login(credentials);
+
+      if ('mfaRequired' in response && response.mfaRequired) {
+        return {
+          ok: false,
+          requiresMfa: true,
+          challengeToken: response.challengeToken,
+          challengeType: response.challengeType,
+        };
+      }
 
       if (!response.token || !response.user) {
         throw new Error('Invalid authentication response from server.');

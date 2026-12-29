@@ -1,0 +1,78 @@
+name: ISense Stage 2.18 Account Security Checks
+
+on:
+  push:
+    branches:
+      - stage-2.18-account-protection
+  pull_request:
+    branches:
+      - stage-2.17-security-hardening
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  backend-security-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: isense
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d isense"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: Bis_model3/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: Bis_model3/backend/requirements.txt
+      - name: Install backend dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+      - name: Validate all Alembic migrations on PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/isense
+          MIGRATION_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/isense
+        run: alembic upgrade head
+      - name: Run Stage 2.18 security unit tests
+        env:
+          APP_ENV: test
+          ISENSE_STORAGE_DIR: /tmp/isense-stage218-tests
+          JWT_SECRET: stage-2.18-ci-only-not-for-production
+        run: |
+          python -m pytest -q tests/test_stage_2_18_account_security.py tests/test_stage_2_18_trusted_devices.py
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Bis_model3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: Bis_model3/package-lock.json
+      - name: Validate Docker Compose configuration
+        env:
+          JWT_SECRET_KEY: stage-2.18-ci-only-not-for-production
+          ISENSE_MFA_ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMA==
+          FRONTEND_URL: http://localhost:8080
+        run: docker compose config --quiet
+      - run: npm ci
+      - run: npm run build

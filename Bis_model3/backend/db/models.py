@@ -197,6 +197,100 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    device_id: Mapped[Optional[str]] = mapped_column(String(64), ForeignKey("trusted_devices.id", ondelete="SET NULL"), nullable=True, index=True)
+
+
+class TrustedDevice(Base):
+    """A browser installation registered after successful account authentication."""
+    __tablename__ = "trusted_devices"
+    __table_args__ = (
+        UniqueConstraint("device_token_hash", name="uq_trusted_devices_token_hash"),
+        Index("idx_trusted_devices_user_active", "user_id", "revoked_at", "last_seen_at"),
+        CheckConstraint("length(device_token_hash) = 64", name="ck_trusted_devices_token_hash_sha256"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    device_name: Mapped[str] = mapped_column(String(160), nullable=False, default="Unknown browser")
+    user_agent: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    last_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    last_login_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AccountSecurity(Base):
+    __tablename__ = "account_security"
+
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pending_totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pending_totp_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    recovery_codes_json: Mapped[List[str]] = mapped_column(JSONType, nullable=False, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
+
+
+class LoginChallenge(Base):
+    __tablename__ = "login_challenges"
+    __table_args__ = (
+        CheckConstraint("challenge_type IN ('totp', 'email')", name="ck_login_challenge_type"),
+        CheckConstraint("attempts <= max_attempts", name="ck_login_challenge_attempts"),
+        Index("idx_login_challenge_user_expiry", "user_id", "expires_at"),
+    )
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    challenge_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    otp_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    otp_salt: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    browser_binding_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class PasskeyCredential(Base):
+    __tablename__ = "passkey_credentials"
+    __table_args__ = (
+        UniqueConstraint("credential_id", name="uq_passkey_credential_id"),
+        Index("idx_passkey_user_active", "user_id", "revoked_at", "last_used_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    credential_id: Mapped[str] = mapped_column(Text, nullable=False)
+    public_key: Mapped[str] = mapped_column(Text, nullable=False)
+    sign_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    transports_json: Mapped[List[str]] = mapped_column(JSONType, nullable=False, default=list)
+    device_name: Mapped[str] = mapped_column(String(160), nullable=False, default="Passkey")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WebAuthnChallenge(Base):
+    __tablename__ = "webauthn_challenges"
+    __table_args__ = (
+        CheckConstraint("purpose IN ('registration', 'authentication')", name="ck_webauthn_challenge_purpose"),
+        Index("idx_webauthn_challenge_user_expiry", "user_id", "expires_at"),
+    )
+
+    challenge_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    challenge: Mapped[str] = mapped_column(Text, nullable=False)
+    purpose: Mapped[str] = mapped_column(String(24), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
 
 class PasswordResetToken(Base):
