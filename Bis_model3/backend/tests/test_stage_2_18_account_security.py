@@ -43,3 +43,36 @@ def test_recovery_code_is_one_time_and_stored_as_hash():
     accepted_again, unchanged = consume_recovery_code(codes[1], remaining)
     assert accepted_again is False
     assert unchanged == remaining
+
+
+
+def test_webauthn_server_api_can_build_registration_and_authentication_options():
+    import json
+    from webauthn import generate_authentication_options, generate_registration_options
+    from webauthn.helpers import options_to_json
+    from webauthn.helpers.structs import (
+        AuthenticatorSelectionCriteria,
+        PublicKeyCredentialDescriptor,
+        ResidentKeyRequirement,
+        UserVerificationRequirement,
+    )
+
+    registration = generate_registration_options(
+        rp_id="localhost",
+        rp_name="ISense",
+        user_id=b"test-user-123",
+        user_name="test@example.com",
+        user_display_name="ISense Test User",
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            resident_key=ResidentKeyRequirement.PREFERRED,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        ),
+    )
+    assert json.loads(options_to_json(registration))["challenge"]
+
+    authentication = generate_authentication_options(
+        rp_id="localhost",
+        allow_credentials=[PublicKeyCredentialDescriptor(id=b"test-credential-id")],
+        user_verification=UserVerificationRequirement.REQUIRED,
+    )
+    assert json.loads(options_to_json(authentication))["challenge"]
