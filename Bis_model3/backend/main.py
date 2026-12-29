@@ -3476,7 +3476,11 @@ def register_whatsapp_verify(payload: RegisterVerifyOTPRequest):
 
 
 @app.post("/api/auth/register/complete")
-async def register_complete(payload: RegisterSessionRequest):
+async def register_complete(
+    payload: RegisterSessionRequest,
+    request: Request,
+    response: Response,
+):
     _require_valid_registration_session(payload.registrationId, payload.registrationToken)
     try:
         pending = registration_store.claim_for_completion(payload.registrationId)
@@ -3524,6 +3528,7 @@ async def register_complete(payload: RegisterSessionRequest):
         created_session_id = session_id
         sessions_db[session_id] = new_user["id"]
         save_state_strict()
+        _remember_and_bind_login_device(new_user, request, response, session_id)
         registration_store.mark_completed(payload.registrationId)
     except WhatsAppLinkingError as e:
         users_db.pop(new_user["id"], None)
