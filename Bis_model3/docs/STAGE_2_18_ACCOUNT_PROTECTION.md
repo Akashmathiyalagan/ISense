@@ -23,6 +23,7 @@ After a valid password:
 - If TOTP is enabled, the user enters an authenticator code or one unused recovery code.
 - Otherwise, ISense sends a short-lived email OTP to the registered address.
 - Challenge tokens are random, stored as SHA-256 hashes, scoped to the user with RLS, expire after ten minutes and permit at most five code attempts.
+- A separate short-lived HttpOnly browser-binding cookie ensures the step-up challenge is completed in the browser that initiated it.
 - Verification requests are rate limited.
 
 No authenticated session is issued before the step-up challenge succeeds.
