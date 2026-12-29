@@ -783,7 +783,7 @@ _CRITICAL_AUDIT_ACTIONS = {
 def _infer_audit_category(action: str, target_type: str) -> str:
     act = (action or "").lower()
     tt = (target_type or "").lower()
-    if act.startswith(("login", "logout", "password_", "suspicious_", "new_ip_", "account_")) or tt == "session":
+    if act.startswith(("login", "logout", "password_", "suspicious_", "new_ip_", "new_device_", "trusted_device_", "totp_", "passkey_", "account_")) or tt == "session":
         return "auth"
     if act.startswith(("document_", "reviewer_")) or tt == "document":
         return "reviewer" if any(k in act for k in ("verified", "rejected", "resubmission", "reviewed")) else "document"
@@ -1917,8 +1917,10 @@ def passkey_registration_verify(
 
 
 @app.post("/api/security/passkeys/authentication-options")
-def passkey_authentication_options(payload: PasskeyAuthenticationOptionsRequest):
+def passkey_authentication_options(payload: PasskeyAuthenticationOptionsRequest, request: Request):
     email = payload.email.strip().lower()
+    if not _login_rate_limiter.allow(f"passkey-options:{_get_client_ip(request)}", 10, 300):
+        raise HTTPException(status_code=429, detail="Too many passkey attempts. Please wait and try again.", headers={"Retry-After": "300"})
     user = next((item for item in users_db.values() if (item.get("email") or "").strip().lower() == email), None)
     if not user or (is_production() and is_demo_user(user)):
         raise HTTPException(status_code=400, detail="Passkey sign-in is unavailable for this account.")
@@ -1959,6 +1961,8 @@ def passkey_authentication_verify(
     request: Request,
     response: Response,
 ):
+    if not _login_rate_limiter.allow(f"passkey-verify:{_get_client_ip(request)}", 10, 300):
+        raise HTTPException(status_code=429, detail="Too many passkey attempts. Please wait and try again.", headers={"Retry-After": "300"})
     try:
         from webauthn import verify_authentication_response
         raw = payload.challengeToken.strip()
