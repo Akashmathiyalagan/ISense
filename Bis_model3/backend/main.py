@@ -1782,6 +1782,7 @@ def setup_totp(
             if record.totp_enabled:
                 raise HTTPException(status_code=409, detail="Authenticator verification is already enabled.")
             record.pending_totp_secret_enc = encrypted
+            record.pending_totp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
         return {"secret": secret, "otpauthUri": totp_uri(secret, current_user.get("email", "")), "message": "Add this account to your authenticator app, then verify a code to enable two-step verification."}
     except HTTPException:
         raise
@@ -1806,12 +1807,17 @@ def enable_totp(
             record = pg_session.get(AccountSecurity, uid)
             if not record or not record.pending_totp_secret_enc:
                 raise HTTPException(status_code=409, detail="Start authenticator setup before enabling it.")
+            if not record.pending_totp_expires_at or record.pending_totp_expires_at <= datetime.now(timezone.utc):
+                record.pending_totp_secret_enc = None
+                record.pending_totp_expires_at = None
+                raise HTTPException(status_code=410, detail="Authenticator setup expired. Start setup again.")
             secret = decrypt_totp_secret(record.pending_totp_secret_enc)
             if not verify_totp(secret, payload.code):
                 raise HTTPException(status_code=400, detail="Authenticator code is incorrect.")
             codes = generate_recovery_codes()
             record.totp_secret_enc = record.pending_totp_secret_enc
             record.pending_totp_secret_enc = None
+            record.pending_totp_expires_at = None
             record.totp_enabled = True
             record.recovery_codes_json = [hash_recovery_code(code) for code in codes]
         _record_audit_log(actor=current_user, action="totp_enabled", target_type="user", target_id=uid, outcome="success")
@@ -1849,6 +1855,7 @@ def disable_totp(
             record.totp_enabled = False
             record.totp_secret_enc = None
             record.pending_totp_secret_enc = None
+            record.pending_totp_expires_at = None
             record.recovery_codes_json = []
         _record_audit_log(actor=current_user, action="totp_disabled", target_type="user", target_id=uid, outcome="success")
         return {"enabled": False}
