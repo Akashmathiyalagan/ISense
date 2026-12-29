@@ -29,6 +29,7 @@ def upgrade() -> None:
             user_id VARCHAR(64) PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
             totp_secret_enc TEXT NULL,
             pending_totp_secret_enc TEXT NULL,
+            pending_totp_expires_at TIMESTAMPTZ NULL,
             totp_enabled BOOLEAN NOT NULL DEFAULT FALSE,
             recovery_codes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
