@@ -199,6 +199,29 @@ class UserSession(Base):
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
 
 
+class TrustedDevice(Base):
+    """A browser installation registered after successful account authentication."""
+    __tablename__ = "trusted_devices"
+    __table_args__ = (
+        UniqueConstraint("device_token_hash", name="uq_trusted_devices_token_hash"),
+        Index("idx_trusted_devices_user_active", "user_id", "revoked_at", "last_seen_at"),
+        CheckConstraint("length(device_token_hash) = 64", name="ck_trusted_devices_token_hash_sha256"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    device_name: Mapped[str] = mapped_column(String(160), nullable=False, default="Unknown browser")
+    user_agent: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    last_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    last_login_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class PasswordResetToken(Base):
     __tablename__ = "password_reset_tokens"
 
