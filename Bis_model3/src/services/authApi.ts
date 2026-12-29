@@ -272,12 +272,13 @@ export const authApi = {
 
   resetPassword: async (
     token: string,
-    newPassword: string
+    newPassword: string,
+    verificationCode?: string
   ): Promise<{ message: string }> => {
     try {
       const response = await apiClient.post<{ message: string }>(
         '/api/auth/reset-password',
-        { token, newPassword }
+        { token, newPassword, verificationCode }
       );
       return response.data;
     } catch (err: any) {
