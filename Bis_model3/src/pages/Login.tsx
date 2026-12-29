@@ -233,7 +233,7 @@ export const Login: React.FC = () => {
             className="w-full justify-center mt-2"
             isLoading={isLoading}
           >
-            Login to Dashboard
+            {challengeToken ? 'Verify and Continue' : 'Login to Dashboard'}
           </Button>
           {!challengeToken && (
             <button
