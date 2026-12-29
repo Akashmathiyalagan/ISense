@@ -28,3 +28,6 @@ google-genai>=1.0.0
 sqlalchemy>=2.0.30,<3
 psycopg[binary]>=3.2.0,<4
 alembic>=1.14.0,<2
+
+# WebAuthn / FIDO2 passkey authentication
+webauthn>=2.2,<3
