@@ -70,6 +70,54 @@ export interface PendingRegistrationState {
   expiresAt: number;
 }
 
+function base64UrlToBytes(value: string): Uint8Array {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4);
+  const binary = window.atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64Url(value: ArrayBuffer): string {
+  const bytes = new Uint8Array(value);
+  let binary = '';
+  bytes.forEach((byte) => { binary += String.fromCharCode(byte); });
+  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function serializePasskeyCredential(credential: PublicKeyCredential): Record<string, unknown> {
+  const response = credential.response;
+  const common = {
+    id: credential.id,
+    rawId: bytesToBase64Url(credential.rawId),
+    type: credential.type,
+    clientExtensionResults: credential.getClientExtensionResults(),
+    authenticatorAttachment: credential.authenticatorAttachment,
+  };
+  if (response instanceof AuthenticatorAttestationResponse) {
+    return {
+      ...common,
+      response: {
+        clientDataJSON: bytesToBase64Url(response.clientDataJSON),
+        attestationObject: bytesToBase64Url(response.attestationObject),
+        transports: response.getTransports?.() || [],
+      },
+    };
+  }
+  if (response instanceof AuthenticatorAssertionResponse) {
+    return {
+      ...common,
+      response: {
+        clientDataJSON: bytesToBase64Url(response.clientDataJSON),
+        authenticatorData: bytesToBase64Url(response.authenticatorData),
+        signature: bytesToBase64Url(response.signature),
+        userHandle: response.userHandle ? bytesToBase64Url(response.userHandle) : null,
+      },
+    };
+  }
+  throw new Error('Unsupported passkey response.');
+}
+
 export const authApi = {
   login: async (credentials: LoginPayload): Promise<AuthResponse | LoginMfaRequired> => {
     try {
@@ -142,6 +190,72 @@ export const authApi = {
   getSecurityActivity: async (): Promise<{ events: Array<Record<string, unknown>>; total: number }> => {
     const response = await apiClient.get('/api/security/activity');
     return response.data;
+  },
+
+  registerPasskey: async (currentPassword: string): Promise<{ message: string }> => {
+    try {
+      if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('This browser does not support passkeys.');
+      const setup = await apiClient.post<{ challengeToken: string; options: Record<string, any> }>(
+        '/api/security/passkeys/registration-options',
+        { currentPassword }
+      );
+      const options = setup.data.options as any;
+      options.challenge = base64UrlToBytes(options.challenge);
+      options.user.id = base64UrlToBytes(options.user.id);
+      options.excludeCredentials = (options.excludeCredentials || []).map((item: any) => ({
+        ...item,
+        id: base64UrlToBytes(item.id),
+      }));
+      const credential = await navigator.credentials.create({ publicKey: options }) as PublicKeyCredential | null;
+      if (!credential) throw new Error('Passkey registration was cancelled.');
+      const response = await apiClient.post<{ message: string }>('/api/security/passkeys/registration-verify', {
+        challengeToken: setup.data.challengeToken,
+        credential: serializePasskeyCredential(credential),
+      });
+      return response.data;
+    } catch (err: any) {
+      if (err instanceof Error && !err.response) throw err;
+      throw new Error(getErrorMessage(err, 'Unable to register passkey.'));
+    }
+  },
+
+  authenticateWithPasskey: async (email: string): Promise<LoginMfaVerified> => {
+    try {
+      if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('This browser does not support passkeys.');
+      const setup = await apiClient.post<{ challengeToken: string; options: Record<string, any> }>(
+        '/api/security/passkeys/authentication-options',
+        { email }
+      );
+      const options = setup.data.options as any;
+      options.challenge = base64UrlToBytes(options.challenge);
+      options.allowCredentials = (options.allowCredentials || []).map((item: any) => ({
+        ...item,
+        id: base64UrlToBytes(item.id),
+      }));
+      const credential = await navigator.credentials.get({ publicKey: options }) as PublicKeyCredential | null;
+      if (!credential) throw new Error('Passkey sign-in was cancelled.');
+      const response = await apiClient.post<LoginMfaVerified>('/api/security/passkeys/authentication-verify', {
+        challengeToken: setup.data.challengeToken,
+        credential: serializePasskeyCredential(credential),
+      });
+      return response.data;
+    } catch (err: any) {
+      if (err instanceof Error && !err.response) throw err;
+      throw new Error(getErrorMessage(err, 'Unable to sign in with passkey.'));
+    }
+  },
+
+  listPasskeys: async (): Promise<Array<{ id: string; deviceName: string; createdAt: string; lastUsedAt?: string | null }>> => {
+    const response = await apiClient.get<{ passkeys: Array<{ id: string; deviceName: string; createdAt: string; lastUsedAt?: string | null }> }>('/api/security/passkeys');
+    return response.data.passkeys || [];
+  },
+
+  deletePasskey: async (id: string, currentPassword: string): Promise<void> => {
+    try {
+      await apiClient.delete(`/api/security/passkeys/${encodeURIComponent(id)}`, { data: { currentPassword } });
+    } catch (err: any) {
+      throw new Error(getErrorMessage(err, 'Unable to remove passkey.'));
+    }
   },
 
   register: async (payload: RegisterPayload): Promise<AuthResponse> => {
