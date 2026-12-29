@@ -1044,7 +1044,7 @@ export const Settings: React.FC = () => {
                       ))}
                     </div>
                     <p className="text-[11px] text-slate-500">
-                      Device recognition is an additional risk signal, not a replacement for your password or two-step verification.
+                      Device recognition is an additional risk signal, not a replacement for your password or two-step verification. Forgetting a device removes its remembered-device record; it does not yet sign out sessions already active on that device.
                     </p>
                   </section>
 
