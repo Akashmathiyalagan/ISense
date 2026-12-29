@@ -1262,7 +1262,7 @@ export const Settings: React.FC = () => {
                               )}
                             </div>
                             <p className="text-slate-500 mt-1">
-                              Last activity: {device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : 'Not available'}
+                              Last sign-in: {device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : 'Not available'}
                               {device.lastIp ? ` · IP ${device.lastIp}` : ''}
                             </p>
                           </div>
