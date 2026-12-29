@@ -1412,6 +1412,10 @@ def _create_login_challenge(user: Dict[str, Any], request: Request, challenge_ty
     )
     try:
         with get_rls_db(user_id, role) as pg_session:
+            pg_session.query(LoginChallenge).filter(
+                LoginChallenge.user_id == user_id,
+                LoginChallenge.expires_at <= now,
+            ).delete(synchronize_session=False)
             pg_session.add(challenge)
     except Exception:
         logger.exception("Could not persist login verification challenge for %s.", user_id)
@@ -1820,6 +1824,10 @@ def _save_webauthn_challenge(user_id: str, role: str, purpose: str, challenge: b
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
     )
     with get_rls_db(user_id, role) as pg_session:
+        pg_session.query(WebAuthnChallenge).filter(
+            WebAuthnChallenge.user_id == user_id,
+            WebAuthnChallenge.expires_at <= datetime.now(timezone.utc),
+        ).delete(synchronize_session=False)
         pg_session.add(row)
     return raw_token
 
