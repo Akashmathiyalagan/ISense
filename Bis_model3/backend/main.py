@@ -1951,17 +1951,25 @@ def passkey_registration_verify(
             credential_id = _b64url_encode(verified.credential_id)
             duplicate = pg_session.query(PasskeyCredential).filter(
                 PasskeyCredential.credential_id == credential_id
-            ).first()
+            ).with_for_update().one_or_none()
             if duplicate:
-                raise HTTPException(status_code=409, detail="This passkey is already registered.")
-            pg_session.add(PasskeyCredential(
-                id=f"pk-{uuid.uuid4().hex}",
-                user_id=uid,
-                credential_id=credential_id,
-                public_key=_b64url_encode(verified.credential_public_key),
-                sign_count=verified.sign_count,
-                device_name="Passkey",
-            ))
+                if duplicate.user_id != uid:
+                    raise HTTPException(status_code=409, detail="This passkey is already registered to another account.")
+                if duplicate.revoked_at is None:
+                    raise HTTPException(status_code=409, detail="This passkey is already registered.")
+                duplicate.revoked_at = None
+                duplicate.public_key = _b64url_encode(verified.credential_public_key)
+                duplicate.sign_count = verified.sign_count
+                duplicate.last_used_at = None
+            else:
+                pg_session.add(PasskeyCredential(
+                    id=f"pk-{uuid.uuid4().hex}",
+                    user_id=uid,
+                    credential_id=credential_id,
+                    public_key=_b64url_encode(verified.credential_public_key),
+                    sign_count=verified.sign_count,
+                    device_name="Passkey",
+                ))
             challenge.consumed_at = datetime.now(timezone.utc)
         _record_audit_log(actor=current_user, action="passkey_registered", target_type="user", target_id=uid, outcome="success")
         return {"message": "Passkey registered successfully."}
