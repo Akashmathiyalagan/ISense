@@ -1688,13 +1688,35 @@ def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, res
         raise HTTPException(status_code=401, detail="Verification code is incorrect or expired.")
 
     client_ip = _get_client_ip(request)
+    previous_ip = user.get("lastLoginIp")
+    previous_activity = user.get("lastActivityAt")
+    user["lastLoginIp"] = client_ip
+    user["lastActivityAt"] = now.isoformat()
     token, session_id = create_access_token(user_id)
     sessions_db[session_id] = user_id
     try:
         save_state_strict()
     except Exception:
         sessions_db.pop(session_id, None)
+        if previous_ip is None:
+            user.pop("lastLoginIp", None)
+        else:
+            user["lastLoginIp"] = previous_ip
+        if previous_activity is None:
+            user.pop("lastActivityAt", None)
+        else:
+            user["lastActivityAt"] = previous_activity
         raise critical_persistence_error()
+    if previous_ip and not _same_ip_network(str(previous_ip), client_ip):
+        _record_audit_log(actor=user, action="new_ip_login_alert", target_type="user", target_id=user_id, outcome="success", details={"previousIp": previous_ip, "newIp": client_ip}, request=request)
+        _emit_user_notification(
+            recipient_user_id=user_id,
+            event_type="security_new_ip_login",
+            title="Sign-in from a new network",
+            message="Your ISense account was accessed from a new network after verification. If this was not you, review your devices and sign out other sessions.",
+            link_url="/settings?section=security",
+            idempotency_key=f"security-new-ip:{session_id}",
+        )
     recognised = _remember_and_bind_login_device(user, request, response, session_id)
     if not recognised:
         _record_audit_log(
@@ -2115,13 +2137,36 @@ def passkey_authentication_verify(
             credential.sign_count = verified.new_sign_count
             credential.last_used_at = datetime.now(timezone.utc)
             challenge.consumed_at = datetime.now(timezone.utc)
+        client_ip = _get_client_ip(request)
+        previous_ip = user.get("lastLoginIp")
+        previous_activity = user.get("lastActivityAt")
+        user["lastLoginIp"] = client_ip
+        user["lastActivityAt"] = datetime.now(timezone.utc).isoformat()
         token, session_id = create_access_token(uid)
         sessions_db[session_id] = uid
         try:
             save_state_strict()
         except Exception:
             sessions_db.pop(session_id, None)
+            if previous_ip is None:
+                user.pop("lastLoginIp", None)
+            else:
+                user["lastLoginIp"] = previous_ip
+            if previous_activity is None:
+                user.pop("lastActivityAt", None)
+            else:
+                user["lastActivityAt"] = previous_activity
             raise critical_persistence_error()
+        if previous_ip and not _same_ip_network(str(previous_ip), client_ip):
+            _record_audit_log(actor=user, action="new_ip_login_alert", target_type="user", target_id=uid, outcome="success", details={"previousIp": previous_ip, "newIp": client_ip}, request=request)
+            _emit_user_notification(
+                recipient_user_id=uid,
+                event_type="security_new_ip_login",
+                title="Sign-in from a new network",
+                message="Your ISense account was accessed from a new network using a passkey. If this was not you, review your devices and sign out other sessions.",
+                link_url="/settings?section=security",
+                idempotency_key=f"security-new-ip:{session_id}",
+            )
         recognised = _remember_and_bind_login_device(user, request, response, session_id)
         if not recognised:
             _record_audit_log(actor=user, action="new_device_login", target_type="user", target_id=uid, outcome="success", details={"ip": _get_client_ip(request), "authMethod": "passkey"}, request=request)
