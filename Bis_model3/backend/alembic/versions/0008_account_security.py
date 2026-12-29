@@ -21,6 +21,10 @@ def upgrade() -> None:
         CREATE INDEX IF NOT EXISTS ix_user_sessions_device_id
             ON public.user_sessions(device_id);
 
+        -- Existing sessions have no trusted-device binding. Force a clean
+        -- re-authentication so every post-migration session is device-bound.
+        UPDATE public.user_sessions SET revoked = TRUE WHERE revoked = FALSE;
+
         CREATE TABLE IF NOT EXISTS public.account_security (
             user_id VARCHAR(64) PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
             totp_secret_enc TEXT NULL,
