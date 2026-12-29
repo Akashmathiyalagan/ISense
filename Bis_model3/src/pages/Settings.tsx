@@ -179,6 +179,11 @@ export const Settings: React.FC = () => {
   const [mfaMessage, setMfaMessage] = useState('');
   const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[]>([]);
   const [securityEvents, setSecurityEvents] = useState<Array<Record<string, unknown>>>([]);
+  const [passkeys, setPasskeys] = useState<Array<{ id: string; deviceName: string; createdAt: string; lastUsedAt?: string | null }>>([]);
+  const [passkeyPassword, setPasskeyPassword] = useState('');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState('');
+
 
 
   // Notifications & Preferences state
@@ -309,6 +314,9 @@ export const Settings: React.FC = () => {
     authApi.getSecurityActivity()
       .then((result) => { if (active) setSecurityEvents(result.events || []); })
       .catch(() => { if (active) setSecurityEvents([]); });
+    authApi.listPasskeys()
+      .then((items) => { if (active) setPasskeys(items); })
+      .catch((err) => { if (active) setPasskeyError(err instanceof Error ? err.message : 'Unable to load passkeys.'); });
     return () => { active = false; };
   }, [activeSection]);
 
@@ -404,6 +412,35 @@ export const Settings: React.FC = () => {
       });
     return () => { active = false; };
   }, [activeSection]);
+
+  const handleRegisterPasskey = async () => {
+    setPasskeyError('');
+    setPasskeyBusy(true);
+    try {
+      const result = await authApi.registerPasskey(passkeyPassword);
+      setPasskeyPassword('');
+      setMfaMessage(result.message);
+      setPasskeys(await authApi.listPasskeys());
+    } catch (err) {
+      setPasskeyError(err instanceof Error ? err.message : 'Unable to register passkey.');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleRemovePasskey = async (id: string) => {
+    setPasskeyError('');
+    setPasskeyBusy(true);
+    try {
+      await authApi.deletePasskey(id, passkeyPassword);
+      setPasskeyPassword('');
+      setPasskeys((items) => items.filter((item) => item.id !== id));
+    } catch (err) {
+      setPasskeyError(err instanceof Error ? err.message : 'Unable to remove passkey.');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
 
   const handleRevokeDevice = async (deviceId: string) => {
     setRevokingDeviceId(deviceId);
@@ -1168,6 +1205,29 @@ export const Settings: React.FC = () => {
                           <p className="text-slate-500">{String(event.timestamp || '')}</p>
                         </div>
                         <span className="text-slate-500">{String(event.result || '')}</span>
+                      </div>
+                    ))}
+                  </section>
+
+                  <section className="space-y-3 pt-4 border-t border-slate-200">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">Passkeys</h3>
+                      <p className="text-slate-500 mt-0.5">Register a device passkey for phishing-resistant sign-in using your device's screen lock, fingerprint or security key.</p>
+                    </div>
+                    {passkeyError && <p role="alert" className="text-xs text-rose-700">{passkeyError}</p>}
+                    <label className="block text-xs font-medium text-slate-700">Confirm your password to manage passkeys</label>
+                    <PasswordInput value={passkeyPassword} onChange={setPasskeyPassword} placeholder="Current password" ariaLabel="Current password for passkey management" />
+                    <Button type="button" size="sm" isLoading={passkeyBusy} disabled={!passkeyPassword} onClick={handleRegisterPasskey}>Register this device as a passkey</Button>
+                    {passkeys.length === 0 ? (
+                      <p className="text-xs text-slate-500">No passkeys registered.</p>
+                    ) : passkeys.map((passkey) => (
+                      <div key={passkey.id} className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-3">
+                        <div>
+                          <p className="text-sm font-semibold text-slate-800">{passkey.deviceName}</p>
+                          <p className="text-[11px] text-slate-500">Added {new Date(passkey.createdAt).toLocaleString()}</p>
+                          {passkey.lastUsedAt && <p className="text-[11px] text-slate-500">Last used {new Date(passkey.lastUsedAt).toLocaleString()}</p>}
+                        </div>
+                        <Button type="button" size="sm" variant="outline" isLoading={passkeyBusy} disabled={!passkeyPassword} onClick={() => handleRemovePasskey(passkey.id)}>Remove</Button>
                       </div>
                     ))}
                   </section>
