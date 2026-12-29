@@ -1733,8 +1733,13 @@ def disable_totp(
             if not record or not record.totp_enabled or not record.totp_secret_enc:
                 raise HTTPException(status_code=409, detail="Two-step verification is not enabled.")
             secret = decrypt_totp_secret(record.totp_secret_enc)
-            if not verify_totp(secret, payload.code):
-                raise HTTPException(status_code=400, detail="Authenticator code is incorrect.")
+            valid_code = verify_totp(secret, payload.code)
+            if not valid_code:
+                valid_code, remaining_codes = consume_recovery_code(payload.code, record.recovery_codes_json or [])
+                if valid_code:
+                    record.recovery_codes_json = remaining_codes
+            if not valid_code:
+                raise HTTPException(status_code=400, detail="Authenticator or recovery code is incorrect.")
             record.totp_enabled = False
             record.totp_secret_enc = None
             record.pending_totp_secret_enc = None
@@ -1763,8 +1768,13 @@ def regenerate_recovery_codes(
             if not record or not record.totp_enabled or not record.totp_secret_enc:
                 raise HTTPException(status_code=409, detail="Enable two-step verification first.")
             secret = decrypt_totp_secret(record.totp_secret_enc)
-            if not verify_totp(secret, payload.code):
-                raise HTTPException(status_code=400, detail="Authenticator code is incorrect.")
+            valid_code = verify_totp(secret, payload.code)
+            if not valid_code:
+                valid_code, remaining_codes = consume_recovery_code(payload.code, record.recovery_codes_json or [])
+                if valid_code:
+                    record.recovery_codes_json = remaining_codes
+            if not valid_code:
+                raise HTTPException(status_code=400, detail="Authenticator or recovery code is incorrect.")
             codes = generate_recovery_codes()
             record.recovery_codes_json = [hash_recovery_code(code) for code in codes]
         _record_audit_log(actor=current_user, action="totp_recovery_codes_regenerated", target_type="user", target_id=uid, outcome="success")
