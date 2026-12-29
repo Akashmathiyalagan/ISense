@@ -59,6 +59,7 @@ Users must store recovery codes securely and separately from the device holding 
 ### 6. Session binding and revocation
 
 - `user_sessions.device_id` associates a session with the remembered browser.
+- Migration 0008 revokes pre-existing unbound sessions so users must sign in again after upgrade.
 - Authenticated API requests validate the persistent session row and check that its bound device has not been revoked.
 - Device revocation marks bound PostgreSQL sessions revoked and removes the local in-process session entries.
 - Password reset continues to revoke all existing sessions.
@@ -100,7 +101,7 @@ python -m pip install -r requirements.txt
 alembic upgrade head
 ```
 
-Then restart the backend and frontend. The new migrations are:
+Then restart the backend and frontend. Existing sessions are intentionally revoked by migration 0008, so users must sign in again. The new migrations are:
 - `0007_trusted_devices`
 - `0008_account_security`
 - `0009_passkeys`
