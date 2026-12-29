@@ -96,13 +96,16 @@ Copy the generated value into `ISENSE_MFA_ENCRYPTION_KEY`. Keep it backed up sec
 
 ## Local deployment steps
 
-For a local Docker Compose deployment, run from `Bis_model3`:
+For a local Docker Compose deployment, first add the generated key and WebAuthn origin to `Bis_model3/.env`, then run from `Bis_model3`:
 
 ```powershell
-docker compose build backend
+docker compose build backend frontend
+docker compose up -d postgres
+docker compose run --rm backend alembic upgrade head
 docker compose up -d
-docker compose exec backend alembic upgrade head
 ```
+
+This applies the schema migration before the application containers begin serving requests.
 
 For a non-Docker backend, run from the backend directory:
 
