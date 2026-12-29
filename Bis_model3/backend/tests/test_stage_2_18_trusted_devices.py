@@ -7,6 +7,9 @@ import main
 
 def _request(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36", cookies=None):
     headers = [(b"user-agent", user_agent.encode("latin-1"))]
+    if cookies:
+        cookie_header = "; ".join(f"{key}={value}" for key, value in cookies.items())
+        headers.append((b"cookie", cookie_header.encode("latin-1")))
     scope = {
         "type": "http",
         "http_version": "1.1",
@@ -19,9 +22,7 @@ def _request(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
         "server": ("isense.test", 443),
         "client": ("203.0.113.10", 50000),
     }
-    request = Request(scope)
-    request._cookies = cookies or {}
-    return request
+    return Request(scope)
 
 
 class _FakeQuery:
@@ -78,9 +79,11 @@ def test_new_device_is_registered_with_hashed_token_and_http_only_cookie(monkeyp
     device = session.added[0]
     assert device.user_id == "usr-test"
     assert len(device.device_token_hash) == 64
-    assert device.device_token_hash != response.headers.get("set-cookie", "")
     cookie = response.headers["set-cookie"].lower()
     assert "isense_device=" in cookie
+    raw_cookie_value = response.headers["set-cookie"].split("isense_device=", 1)[1].split(";", 1)[0]
+    import hashlib
+    assert hashlib.sha256(raw_cookie_value.encode("utf-8")).hexdigest() == device.device_token_hash
     assert "httponly" in cookie
     assert "samesite=lax" in cookie
 
