@@ -15,6 +15,20 @@ permissions:
 jobs:
   backend-security-tests:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: isense
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d isense"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: Bis_model3/backend
@@ -29,6 +43,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pytest
+      - name: Validate all Alembic migrations on PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/isense
+          MIGRATION_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/isense
+        run: alembic upgrade head
       - name: Run Stage 2.18 security unit tests
         env:
           APP_ENV: test
