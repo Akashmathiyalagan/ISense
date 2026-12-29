@@ -26,6 +26,7 @@ export const Login: React.FC = () => {
   const [challengeToken, setChallengeToken] = useState('');
   const [challengeType, setChallengeType] = useState<'totp' | 'email'>('email');
   const [mfaCode, setMfaCode] = useState('');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
   const { loginWithStatus, completeVerifiedSession } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -79,6 +80,24 @@ export const Login: React.FC = () => {
     }
   };
 
+
+  const handlePasskeyLogin = async () => {
+    setError(null);
+    if (!email.trim()) {
+      setError('Enter your registered email address first, then choose Sign in with passkey.');
+      return;
+    }
+    setPasskeyBusy(true);
+    try {
+      const verified = await authApi.authenticateWithPasskey(email.trim());
+      completeVerifiedSession(verified.user, verified.token);
+      navigate('/dashboard');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey sign-in failed.');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
@@ -216,6 +235,17 @@ export const Login: React.FC = () => {
           >
             Login to Dashboard
           </Button>
+          {!challengeToken && (
+            <button
+              type="button"
+              onClick={handlePasskeyLogin}
+              disabled={passkeyBusy || isLoading}
+              className="w-full rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-800 font-semibold text-sm py-2.5 flex items-center justify-center gap-2"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              {passkeyBusy ? 'Waiting for passkey…' : 'Sign in with passkey'}
+            </button>
+          )}
         </form>
 
         {/* Unified Platform Note */}
