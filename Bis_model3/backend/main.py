@@ -1,5 +1,6 @@
 import os
 import base64
+import ipaddress
 
 import re
 import uuid
@@ -1401,6 +1402,17 @@ def _set_device_cookie(response: Response, request: Request, raw_token: str) -> 
 
 
 
+def _same_ip_network(left: str, right: str) -> bool:
+    try:
+        a, b = ipaddress.ip_address(left), ipaddress.ip_address(right)
+        if a.version != b.version:
+            return False
+        prefix = 24 if a.version == 4 else 64
+        return ipaddress.ip_network(f"{a}/{prefix}", strict=False) == ipaddress.ip_network(f"{b}/{prefix}", strict=False)
+    except ValueError:
+        return bool(left and right and hmac.compare_digest(left, right))
+
+
 def _is_trusted_device(user: Dict[str, Any], request: Request) -> bool:
     if not get_database_url():
         return False
@@ -1421,7 +1433,7 @@ def _is_trusted_device(user: Dict[str, Any], request: Request) -> bool:
             # An IP change is a risk signal, not a permanent block. It triggers
             # the same short-lived step-up flow and refreshes the recorded IP.
             current_ip = _get_client_ip(request)[:64]
-            return not device.last_ip or hmac.compare_digest(str(device.last_ip), current_ip)
+            return not device.last_ip or _same_ip_network(str(device.last_ip), current_ip)
     except Exception:
         logger.exception("Trusted-device lookup failed for user %s.", user_id)
         return False
