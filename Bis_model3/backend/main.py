@@ -1448,7 +1448,7 @@ def _create_login_challenge(user: Dict[str, Any], request: Request, response: Re
         challenge_type=challenge_type,
         otp_hash=otp_hash,
         otp_salt=otp_salt,
-        device_token_hash=device_hash,
+        browser_binding_hash=device_hash,
         user_agent=(request.headers.get("user-agent") or "")[:512],
         ip_address=_get_client_ip(request)[:64],
         expires_at=now + timedelta(minutes=10),
@@ -1626,8 +1626,8 @@ def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, res
                 or challenge.consumed_at is not None
                 or challenge.expires_at <= now
                 or challenge.attempts >= challenge.max_attempts
-                or not challenge.device_token_hash
-                or not hmac.compare_digest(challenge.device_token_hash, browser_binding_hash)
+                or not challenge.browser_binding_hash
+                or not hmac.compare_digest(challenge.browser_binding_hash, browser_binding_hash)
             ):
                 challenge_error = True
             else:
