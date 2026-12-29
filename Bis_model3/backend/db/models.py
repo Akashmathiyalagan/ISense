@@ -197,6 +197,7 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    device_id: Mapped[Optional[str]] = mapped_column(String(64), ForeignKey("trusted_devices.id", ondelete="SET NULL"), nullable=True, index=True)
 
 
 class TrustedDevice(Base):
@@ -220,6 +221,40 @@ class TrustedDevice(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     last_login_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AccountSecurity(Base):
+    __tablename__ = "account_security"
+
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pending_totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    recovery_codes_json: Mapped[List[str]] = mapped_column(JSONType, nullable=False, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
+
+
+class LoginChallenge(Base):
+    __tablename__ = "login_challenges"
+    __table_args__ = (
+        CheckConstraint("challenge_type IN ('totp', 'email')", name="ck_login_challenge_type"),
+        CheckConstraint("attempts <= max_attempts", name="ck_login_challenge_attempts"),
+        Index("idx_login_challenge_user_expiry", "user_id", "expires_at"),
+    )
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    challenge_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    otp_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    otp_salt: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    device_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
 
 class PasswordResetToken(Base):
