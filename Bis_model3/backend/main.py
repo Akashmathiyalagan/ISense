@@ -1687,6 +1687,7 @@ def verify_login_challenge(payload: LoginMfaVerifyRequest, request: Request, res
         )
         raise HTTPException(status_code=401, detail="Verification code is incorrect or expired.")
 
+    _failed_login_tracker.reset(f"fail:{(user.get('email') or '').strip().lower()}")
     client_ip = _get_client_ip(request)
     previous_ip = user.get("lastLoginIp")
     previous_activity = user.get("lastActivityAt")
