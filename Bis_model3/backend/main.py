@@ -1411,11 +1411,17 @@ def _is_trusted_device(user: Dict[str, Any], request: Request) -> bool:
     user_id, role = str(user.get("id") or ""), normalize_role(user)
     try:
         with get_rls_db(user_id, role) as pg_session:
-            return pg_session.query(TrustedDevice).filter(
+            device = pg_session.query(TrustedDevice).filter(
                 TrustedDevice.user_id == user_id,
                 TrustedDevice.device_token_hash == token_hash,
                 TrustedDevice.revoked_at.is_(None),
-            ).first() is not None
+            ).one_or_none()
+            if device is None:
+                return False
+            # An IP change is a risk signal, not a permanent block. It triggers
+            # the same short-lived step-up flow and refreshes the recorded IP.
+            current_ip = _get_client_ip(request)[:64]
+            return not device.last_ip or hmac.compare_digest(str(device.last_ip), current_ip)
     except Exception:
         logger.exception("Trusted-device lookup failed for user %s.", user_id)
         return False
