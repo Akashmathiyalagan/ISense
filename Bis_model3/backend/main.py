@@ -1321,7 +1321,7 @@ def require_application_access(
 # Stage 2.18: browser-device recognition. This cookie is a recognition signal,
 # not a substitute for password, MFA, or account-recovery verification.
 _DEVICE_COOKIE_NAME = "isense_device"
-_DEVICE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365
+_DEVICE_COOKIE_MAX_AGE = 60 * 60 * 24 * 30
 
 
 def _device_label(user_agent: str) -> str:
