@@ -220,9 +220,31 @@ def get_db() -> Generator[Session, None, None]:
         session.close()
 
 
+RLS_APPLICATION_ROLES = frozenset({
+    "manufacturer",
+    "reviewer",
+    "admin",
+    "security_admin",
+    "super_admin",
+})
+
+
 @contextmanager
 def get_rls_db(user_id: str, role: str) -> Generator[Session, None, None]:
-    """Yield a PostgreSQL session scoped to non-superuser `isense_app` with RLS context."""
+    """Yield a transaction scoped to isense_app and a validated authenticated identity.
+
+    This helper is deliberately fail-closed: callers must provide a non-empty user
+    identifier and a canonical application role. The role and identity are applied
+    with transaction-local settings so pooled connections cannot retain tenant
+    context after the transaction ends.
+    """
+    normalized_user_id = str(user_id or "").strip()
+    normalized_role = str(role or "").strip().lower()
+    if not normalized_user_id:
+        raise ValueError("RLS user_id must not be empty.")
+    if normalized_role not in RLS_APPLICATION_ROLES:
+        raise ValueError("Unsupported RLS application role.")
+
     eng = get_engine()
     if eng is None:
         raise RuntimeError("PostgreSQL DATABASE_URL is not configured.")
@@ -231,8 +253,17 @@ def get_rls_db(user_id: str, role: str) -> Generator[Session, None, None]:
         if _active_connection_mode == "transaction_pooler":
             session.execute(text(f"SET LOCAL statement_timeout = {int(_active_statement_timeout_ms)}"))
         session.execute(text("SET LOCAL ROLE isense_app"))
-        session.execute(text("SELECT set_config('app.current_user_id', :uid, true)"), {"uid": str(user_id or "")})
-        session.execute(text("SELECT set_config('app.current_role', :rl, true)"), {"rl": str(role or "manufacturer")})
+        active_role = session.execute(text("SELECT current_user")).scalar()
+        if active_role != "isense_app":
+            raise RuntimeError("PostgreSQL RLS role activation failed.")
+        session.execute(
+            text("SELECT set_config('app.current_user_id', :uid, true)"),
+            {"uid": normalized_user_id},
+        )
+        session.execute(
+            text("SELECT set_config('app.current_role', :rl, true)"),
+            {"rl": normalized_role},
+        )
         yield session
         session.commit()
     except Exception:
